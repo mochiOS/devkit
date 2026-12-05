@@ -120,6 +120,17 @@ pub fn reopen(report: &CrashReport) -> io::Result<()> {
     native::reopen(report.summary.package_id.as_deref().ok_or_else(invalid)?)
 }
 #[cfg(feature = "ui")]
+/// App-provided text for the shared crash dialog layout and actions.
+pub struct CrashDialogText {
+    pub accessibility_label: &'static str,
+    pub heading: String,
+    pub message: String,
+    pub details: &'static str,
+    pub reopen: &'static str,
+    pub close: &'static str,
+}
+
+#[cfg(feature = "ui")]
 pub fn crash_dialog(
     report: &CrashReport,
     count: usize,
@@ -127,16 +138,37 @@ pub fn crash_dialog(
     details: impl Fn() + 'static,
     close: impl Fn() + Clone + 'static,
 ) -> Box<dyn viewkit::view::View> {
+    crash_dialog_with_text(
+        CrashDialogText {
+            accessibility_label: "Application crash report",
+            heading: format!("{} closed unexpectedly", report.summary.name),
+            message: format!("{count} local crash report(s). You can view the details or reopen the application."),
+            details: "Details",
+            reopen: "Reopen",
+            close: "Close",
+        },
+        report.summary.package_id.is_some(), reopen, details, close,
+    )
+}
+
+#[cfg(feature = "ui")]
+pub fn crash_dialog_with_text(
+    text: CrashDialogText,
+    can_reopen: bool,
+    reopen: impl Fn() + 'static,
+    details: impl Fn() + 'static,
+    close: impl Fn() + Clone + 'static,
+) -> Box<dyn viewkit::view::View> {
     use viewkit::prelude::*;
     let dismiss = close.clone();
-    Box::new(Dialog::new().accessibility_label("Application crash report").on_dismiss(move || dismiss()).content(
+    Box::new(Dialog::new().accessibility_label(text.accessibility_label).on_dismiss(move || dismiss()).content(
         VStack::new().gap(StackGap::Large)
-            .child(Text::styled(format!("{} closed unexpectedly", report.summary.name), TextRole::TitleMedium))
-            .child(Text::body(format!("{count} local crash report(s). You can view the details or reopen the application.")))
+            .child(Text::styled(text.heading, TextRole::TitleMedium))
+            .child(Text::body(text.message))
             .child(HStack::new().gap(StackGap::Medium)
-                .child(Button::new("Details").on_click(details))
-                .child(Button::new("Reopen").enabled(report.summary.package_id.is_some()).on_click(reopen))
-                .child(Button::new("Close").on_click(close)))))
+                .child(Button::new(text.details).on_click(details))
+                .child(Button::new(text.reopen).enabled(can_reopen).on_click(reopen))
+                .child(Button::new(text.close).on_click(close)))))
 }
 #[cfg(target_os = "mochios")]
 mod native {
