@@ -35,6 +35,16 @@ impl DocumentController {
         revision: impl Fn() -> u64 + 'static,
         io: DocumentIo<F>,
     ) -> Result<Self, TaskStartError> {
+        Self::new_background_in(Language::current(), info, root_directory, revision, io)
+    }
+
+    pub(super) fn new_background_in<F: DocumentFormat>(
+        language: Language,
+        info: DocumentInfo,
+        root_directory: Option<PathBuf>,
+        revision: impl Fn() -> u64 + 'static,
+        io: DocumentIo<F>,
+    ) -> Result<Self, TaskStartError> {
         let scope = Rc::new(TaskScope::new()?);
         let revision: Rc<RevisionProvider> = Rc::new(revision);
         let owner = Rc::new(RefCell::new(std::rc::Weak::<ControllerState>::new()));
@@ -48,9 +58,11 @@ impl DocumentController {
                 let state = read_owner
                     .borrow()
                     .upgrade()
-                    .ok_or("The document has closed.")?;
+                    .ok_or(language.text("The document has closed.", "書類は閉じられています。"))?;
                 if state.busy.get() {
-                    return Err("A document operation is already running.".into());
+                    return Err(
+                    language.text("A document operation is already running.", "書類を処理中です。").into(),
+                );
                 }
                 let opening_revision = read_revision();
                 let current = state.file.borrow().clone();
@@ -84,7 +96,14 @@ impl DocumentController {
                                 match result {
                                     Ok((file, content, metadata)) => {
                                         if revision() != opening_revision {
-                                            fail(&state, "The document could not be opened.", "The document changed while reading. Your edits have been kept. Try opening the file again.".into());
+                                            fail(
+                                                &state,
+                                                open_error_title(language),
+                                                language.text(
+                                                    "The document changed while reading. Your edits have been kept. Try opening the file again.",
+                                                    "読み込み中に書類が編集されました。変更は保持されています。もう一度開いてください。",
+                                                ).into(),
+                                            );
                                             return;
                                         }
                                         apply(content);
@@ -96,7 +115,7 @@ impl DocumentController {
                                     }
                                     Err(error) => fail(
                                         &state,
-                                        "The document could not be opened.",
+                                        open_error_title(state.language),
                                         error.to_string(),
                                     ),
                                 }
@@ -105,7 +124,7 @@ impl DocumentController {
                     )
                     .map_err(|e| e.to_string())?;
                 state.busy.set(true);
-                *state.status.borrow_mut() = Some("Opening…".into());
+                *state.status.borrow_mut() = Some(language.text("Opening…", "開いています…").into());
                 Ok(OperationOutcome::Pending)
             },
         );
@@ -116,6 +135,7 @@ impl DocumentController {
         let format = io.format;
         let save_scope = scope.clone();
         let controller = Self::with_operations(
+            language,
             info,
             root_directory,
             move || revision(),
@@ -124,9 +144,11 @@ impl DocumentController {
                 let state = save_owner
                     .borrow()
                     .upgrade()
-                    .ok_or("The document has closed.")?;
+                    .ok_or(language.text("The document has closed.", "書類は閉じられています。"))?;
                 if state.busy.get() {
-                    return Err("A document operation is already running.".into());
+                    return Err(
+                    language.text("A document operation is already running.", "書類を処理中です。").into(),
+                );
                 }
                 let saved_revision = save_revision();
                 let content = snapshot()?;
@@ -164,7 +186,7 @@ impl DocumentController {
                                             DocumentInfo::at(file.path().to_path_buf(), metadata);
                                         *state.file.borrow_mut() = Some(file);
                                         state.saved_revision.set(saved_revision);
-                                        *state.status.borrow_mut() = Some("Saved".into());
+                                        *state.status.borrow_mut() = Some(saved_status(language));
                                         if revision() == saved_revision {
                                             let panel = state
                                                 .open_panel
@@ -175,14 +197,17 @@ impl DocumentController {
                                                 complete_pending(&state, &panel);
                                             }
                                         } else {
-                                            *state.status.borrow_mut() = Some("Saved earlier changes; new changes remain unsaved.".into());
+                                            *state.status.borrow_mut() = Some(language.text(
+                                                "Saved earlier changes; new changes remain unsaved.",
+                                                "保存を開始した時点までの変更を保存しました。その後の変更は未保存です。",
+                                            ).into());
                                             state.pending.set(PendingAction::None);
                                             state.pending_open.borrow_mut().take();
                                         }
                                     }
                                     Err(error) => fail(
                                         &state,
-                                        "The document could not be saved.",
+                                        save_error_title(language),
                                         error.to_string(),
                                     ),
                                 }
@@ -191,7 +216,7 @@ impl DocumentController {
                     )
                     .map_err(|e| e.to_string())?;
                 state.busy.set(true);
-                *state.status.borrow_mut() = Some("Saving…".into());
+                *state.status.borrow_mut() = Some(language.text("Saving…", "保存しています…").into());
                 Ok(OperationOutcome::Pending)
             },
         );
@@ -215,20 +240,26 @@ impl DocumentController {
     /// new_background以外のコントローラー、I/O実行中はErrです。
     /// 読み込み失敗は後で標準エラー表示とstatusに反映します。
     pub fn open_file(&self, file: DocumentFile) -> Result<(), String> {
+        let language = self.state.language;
         if self.is_busy() {
-            return Err("A document operation is already running.".into());
+            return Err(
+                    language.text("A document operation is already running.", "書類を処理中です。").into(),
+                );
         }
         let read = self
             .operations
             .received
             .borrow()
             .clone()
-            .ok_or("This controller does not accept owned document files.")?;
+            .ok_or(language.text(
+                "This controller does not accept owned document files.",
+                "受け取った書類をこのウィンドウで開くことはできません。",
+            ))?;
         let weak = Rc::downgrade(&self.state);
         let operation = Box::new(move || {
             if let Err(error) = read(file) {
                 if let Some(state) = weak.upgrade() {
-                    fail(&state, "The document could not be opened.", error);
+                    fail(&state, open_error_title(state.language), error);
                 }
             }
         });
@@ -255,7 +286,7 @@ impl DocumentController {
                         state.saved_revision.set((operations.revision)());
                     }
                     Ok(OperationOutcome::Pending) => {}
-                    Err(error) => fail(&state, "The document could not be opened.", error),
+                    Err(error) => fail(&state, open_error_title(state.language), error),
                 }
             }
         }));
@@ -269,6 +300,10 @@ impl DocumentController {
         }
     }
 }
+fn open_error_title(language: Language) -> &'static str {
+    language.text("The document could not be opened.", "書類を開けませんでした")
+}
+
 fn fail(state: &ControllerState, title: &str, error: String) {
     state.busy.set(false);
     state.pending.set(PendingAction::None);

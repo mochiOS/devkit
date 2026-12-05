@@ -15,6 +15,7 @@ use viewkit::event::{EventContext, EventResult, ViewEvent};
 use viewkit::prelude::*;
 use viewkit::view::{Constraints, MeasureContext, PaintContext};
 
+use crate::localization::Language;
 use crate::{Alert, OpenPanel, OpenPanelOptions, SavePanel, SavePanelOptions, request_exit};
 
 type RevisionProvider = dyn Fn() -> u64;
@@ -113,6 +114,7 @@ enum SaveCurrentResult {
 }
 
 struct ControllerState {
+    language: Language,
     info: RefCell<DocumentInfo>,
     saved_revision: Cell<u64>,
     status: RefCell<Option<String>>,
@@ -159,6 +161,7 @@ impl DocumentController {
         save: impl Fn(&Path) -> Result<DocumentMetadata, String> + 'static,
     ) -> Self {
         Self::with_operations(
+            Language::current(),
             info,
             root_directory,
             revision,
@@ -168,6 +171,7 @@ impl DocumentController {
     }
 
     fn with_operations(
+        language: Language,
         info: DocumentInfo,
         root_directory: Option<PathBuf>,
         revision: impl Fn() -> u64 + 'static,
@@ -176,6 +180,7 @@ impl DocumentController {
     ) -> Self {
         let revision = Rc::new(revision);
         let state = Rc::new(ControllerState {
+            language,
             info: RefCell::new(info),
             saved_revision: Cell::new(revision()),
             status: RefCell::new(None),
@@ -322,7 +327,7 @@ impl DocumentController {
             Err(error) => {
                 *self.state.status.borrow_mut() = Some(error.clone());
                 self.alert
-                    .present_error("The document could not be saved.", error);
+                    .present_error(save_error_title(self.state.language), error);
                 SaveRequest::Failed
             }
         }
@@ -363,15 +368,21 @@ impl DocumentController {
             Ok(OperationOutcome::Complete(metadata)) => {
                 *self.state.info.borrow_mut() = DocumentInfo::at(path, metadata);
                 self.state.saved_revision.set((self.operations.revision)());
-                *self.state.status.borrow_mut() = Some(String::from("Reverted"));
+                *self.state.status.borrow_mut() =
+                    Some(self.state.language.text("Reverted", "最後の保存状態に戻しました").into());
                 true
             }
             Ok(OperationOutcome::Pending) => false,
             Err(error) => {
-                let error = format!("Unable to revert: {error}");
+                let language = self.state.language;
+                let prefix = language.text("Unable to revert:", "最後の保存状態に戻せませんでした。");
+                let error = format!("{prefix} {error}");
                 *self.state.status.borrow_mut() = Some(error.clone());
                 self.alert
-                    .present_error("The document could not be reverted.", error);
+                    .present_error(language.text(
+                        "The document could not be reverted.",
+                        "書類を元に戻せませんでした",
+                    ), error);
                 false
             }
         }
@@ -413,8 +424,8 @@ impl DocumentController {
             return;
         }
         self.state.pending.set(action);
-        let name = self.state.info.borrow().display_name.clone();
-        let message = format!("Your changes to {name} will be lost if you don't save them.");
+        let language = self.state.language;
+        let message = confirmation_message(&self.state.info.borrow(), language);
 
         let save_state = Rc::clone(&self.state);
         let save_operations = Rc::clone(&self.operations);
@@ -424,9 +435,14 @@ impl DocumentController {
         let discard_state = Rc::clone(&self.state);
         let discard_open_panel = self.open_panel.clone();
         let cancel_state = Rc::clone(&self.state);
-        let window = request_document_confirmation_window(
-            "Save changes?",
+        let window = request_document_confirmation_window_with_labels(
+            language.text("Save changes?", "変更を保存しますか？"),
             message,
+            DocumentConfirmationLabels {
+                save: language.text("Save", "保存").into(),
+                discard: language.text("Don't Save", "保存しない").into(),
+                cancel: language.text("Cancel", "キャンセル").into(),
+            },
             move || {
                 save_state.confirmation_window.set(None);
                 match save_current_document(&save_state, &save_operations) {
@@ -439,7 +455,7 @@ impl DocumentController {
                     }
                     Err(error) => {
                         *save_state.status.borrow_mut() = Some(error.clone());
-                        save_alert.present_error("The document could not be saved.", error);
+                        save_alert.present_error(save_error_title(language), error);
                     }
                 }
             },
@@ -552,6 +568,26 @@ impl View for DocumentController {
     }
 }
 
+fn confirmation_message(info: &DocumentInfo, language: Language) -> String {
+    let name = if info.path.is_none() && info.display_name == "Untitled" {
+        language.text("Untitled", "名称未設定")
+    } else {
+        &info.display_name
+    };
+    match language {
+        Language::English => format!("Your changes to {name} will be lost if you don't save them."),
+        Language::Japanese => format!("「{name}」の変更は、保存しないと失われます。"),
+    }
+}
+
+fn save_error_title(language: Language) -> &'static str {
+    language.text("The document could not be saved.", "書類を保存できませんでした")
+}
+
+fn saved_status(language: Language) -> String {
+    language.text("Saved", "保存しました").into()
+}
+
 fn display_name(path: &Path) -> String {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -596,14 +632,16 @@ fn save_to_path(
     operations: &Operations,
     path: &Path,
 ) -> Result<bool, String> {
-    let metadata =
-        match (operations.save)(path).map_err(|error| format!("Unable to save: {error}"))? {
-            OperationOutcome::Pending => return Ok(false),
-            OperationOutcome::Complete(metadata) => metadata,
-        };
+    let metadata = match (operations.save)(path).map_err(|error| {
+        let prefix = state.language.text("Unable to save:", "保存できませんでした。");
+        format!("{prefix} {error}")
+    })? {
+        OperationOutcome::Pending => return Ok(false),
+        OperationOutcome::Complete(metadata) => metadata,
+    };
     *state.info.borrow_mut() = DocumentInfo::at(path.to_path_buf(), metadata);
     state.saved_revision.set((operations.revision)());
-    *state.status.borrow_mut() = Some(String::from("Saved"));
+    *state.status.borrow_mut() = Some(saved_status(state.language));
     Ok(true)
 }
 
@@ -679,6 +717,25 @@ mod tests {
     }
 
     #[test]
+    fn unsaved_confirmation_localizes_unnamed_documents_without_renaming_files() {
+        let metadata = DocumentMetadata::new("Plain Text", "UTF-8");
+        let untitled = DocumentInfo::untitled(metadata.clone());
+        assert_eq!(
+            confirmation_message(&untitled, Language::English),
+            "Your changes to Untitled will be lost if you don't save them."
+        );
+        assert_eq!(
+            confirmation_message(&untitled, Language::Japanese),
+            "「名称未設定」の変更は、保存しないと失われます。"
+        );
+        let file = DocumentInfo::at(PathBuf::from("Untitled"), metadata);
+        assert_eq!(
+            confirmation_message(&file, Language::Japanese),
+            "「Untitled」の変更は、保存しないと失われます。"
+        );
+    }
+
+    #[test]
     fn edited_document_defers_close_and_presents_confirmation() {
         let root = temporary_directory();
         let revision = Rc::new(Cell::new(0));
@@ -746,7 +803,10 @@ mod tests {
         assert!(controller.is_presenting());
         assert_eq!(
             controller.status().as_deref(),
-            Some("Unable to save: The disk is full.")
+            Some(controller.state.language.text(
+                "Unable to save: The disk is full.",
+                "保存できませんでした。 The disk is full.",
+            ))
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -802,7 +862,10 @@ mod tests {
 
         assert!(controller.revert());
         assert!(!controller.is_edited());
-        assert_eq!(controller.status().as_deref(), Some("Reverted"));
+        assert_eq!(
+            controller.status().as_deref(),
+            Some(controller.state.language.text("Reverted", "最後の保存状態に戻しました"))
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

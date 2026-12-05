@@ -55,6 +55,10 @@ struct Fixture {
 }
 impl Fixture {
     fn new(format: Format, named: bool) -> Self {
+        Self::with_language(format, named, Language::English)
+    }
+
+    fn with_language(format: Format, named: bool, language: Language) -> Self {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -77,7 +81,8 @@ impl Fixture {
         } else {
             DocumentInfo::untitled(DocumentMetadata::new("Text", "UTF-8"))
         };
-        let controller = DocumentController::new_background(
+        let controller = DocumentController::new_background_in(
+            language,
             info,
             Some(root.clone()),
             move || r.get(),
@@ -201,6 +206,22 @@ fn save_snapshot_does_not_mark_later_edits_clean_or_close_the_window() {
     assert!(!closed.get());
     assert!(f.controller.status().unwrap().contains("unsaved"));
 }
+#[test]
+fn background_save_status_follows_the_interface_language() {
+    for (language, saving, saved) in [
+        (Language::English, "Saving…", "Saved"),
+        (Language::Japanese, "保存しています…", "保存しました"),
+    ] {
+        let f = Fixture::with_language(Format::default(), true, language);
+        f.edit("new content");
+        assert_eq!(f.controller.request_save(), SaveRequest::Started);
+        assert_eq!(f.controller.status().as_deref(), Some(saving));
+        f.pump();
+        assert_eq!(f.controller.status().as_deref(), Some(saved));
+        assert!(!f.controller.is_edited());
+    }
+}
+
 #[test]
 fn failed_save_preserves_dirty_state_and_never_runs_close_continuation() {
     let f = Fixture::new(
