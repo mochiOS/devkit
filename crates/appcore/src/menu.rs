@@ -320,6 +320,7 @@ impl ApplicationMenu {
 pub struct ApplicationMenuBar<Content> {
     content: Content,
     menus: Vec<ApplicationMenu>,
+    focused_menu: Cell<Option<usize>>,
     pending_request: Cell<Option<(u64, usize)>>,
 }
 
@@ -328,6 +329,7 @@ impl<Content> ApplicationMenuBar<Content> {
         Self {
             content,
             menus: Vec::new(),
+            focused_menu: Cell::new(None),
             pending_request: Cell::new(None),
         }
     }
@@ -342,52 +344,46 @@ impl<Content> ApplicationMenuBar<Content> {
         &self.content
     }
 
-    fn bar_height(theme: &Theme) -> f32 {
-        theme.layout.compact_control_height
+    fn bar_height(context: &MeasureContext<'_>) -> f32 {
+        let line_height = context.typography.style(TextRole::Label).line_height
+            * context.text_measurer.font_scale();
+        context.theme.layout.compact_control_height.max(line_height + context.theme.spacing.small * 2.0)
     }
 
-    fn bar_bounds(bounds: Rect, theme: &Theme) -> Rect {
-        Rect::new(
-            bounds.origin.x,
-            bounds.origin.y,
-            bounds.size.width,
-            Self::bar_height(theme).min(bounds.size.height),
-        )
+    fn bar_bounds(bounds: Rect, height: f32) -> Rect {
+        Rect::new(bounds.origin.x, bounds.origin.y, bounds.size.width, height)
     }
 
-    fn content_bounds(bounds: Rect, theme: &Theme) -> Rect {
-        let height = Self::bar_height(theme).min(bounds.size.height);
-        Rect::new(
-            bounds.origin.x,
-            bounds.origin.y + height,
-            bounds.size.width,
-            (bounds.size.height - height).max(0.0),
-        )
+    fn content_bounds(bounds: Rect, height: f32) -> Rect {
+        Rect::new(bounds.origin.x, bounds.origin.y + height, bounds.size.width,
+                  (bounds.size.height - height).max(0.0))
     }
 
-    fn menu_width(menu: &ApplicationMenu, theme: &Theme) -> f32 {
-        let estimated_text = menu.title.chars().count() as f32 * 8.0;
-        (estimated_text + theme.spacing.large * 2.0).max(48.0)
+    fn menu_title(menu: &ApplicationMenu) -> Text {
+        Text::label(&menu.title)
+            .single_line(true)
+            .alignment(TextAlignment::Center)
     }
 
-    fn menu_bounds(&self, bounds: Rect, theme: &Theme) -> Vec<Rect> {
-        let bar = Self::bar_bounds(bounds, theme);
-        let mut x = bar.origin.x + theme.spacing.small;
+    fn menu_bounds(&self, bar: Rect, context: &mut MeasureContext<'_>) -> Vec<Rect> {
+        let mut x = bar.origin.x + context.theme.spacing.small;
+        let padding = context.theme.spacing.large * 2.0;
+        let right = bar.origin.x + bar.size.width;
+        let constraints = Constraints::new(Size::new(0.0, 0.0), Size::new(f32::INFINITY, bar.size.height));
         self.menus
             .iter()
-            .map(|menu| {
-                let width = Self::menu_width(menu, theme);
+            .map_while(|menu| {
+                let remaining = (right - x).max(0.0);
+                if remaining <= 0.0 {
+                    return None;
+                }
+                let text = Self::menu_title(menu).measure(constraints, context);
+                let width = (text.width.ceil() + padding).max(48.0).min(remaining);
                 let result = Rect::new(x, bar.origin.y, width, bar.size.height);
                 x += width;
-                result
+                Some(result)
             })
             .collect()
-    }
-
-    fn menu_at(&self, bounds: Rect, position: Point, theme: &Theme) -> Option<usize> {
-        self.menu_bounds(bounds, theme)
-            .iter()
-            .position(|menu| menu.contains(position))
     }
 
     fn show_menu(&self, index: usize, anchor: Rect, context: &mut EventContext<'_>) {
@@ -407,7 +403,7 @@ impl<Content> ApplicationMenuBar<Content> {
 
 impl<Content: View> View for ApplicationMenuBar<Content> {
     fn measure(&self, constraints: Constraints, context: &mut MeasureContext<'_>) -> Size {
-        let bar_height = Self::bar_height(context.theme);
+        let bar_height = Self::bar_height(context);
         let content_constraints = Constraints::new(
             Size::new(
                 constraints.minimum.width,
@@ -423,23 +419,38 @@ impl<Content: View> View for ApplicationMenuBar<Content> {
     }
 
     fn paint(&self, bounds: Rect, context: &mut PaintContext<'_>) {
-        self.content
-            .paint(Self::content_bounds(bounds, context.theme), context);
-
-        let bar = Self::bar_bounds(bounds, context.theme);
+        let (bar, menu_bounds) = {
+            let mut measure = MeasureContext {
+                theme: context.theme,
+                typography: context.typography,
+                text_measurer: context.text_measurer,
+            };
+            let height = Self::bar_height(&measure).min(bounds.size.height);
+            let bar = Self::bar_bounds(bounds, height);
+            (bar, self.menu_bounds(bar, &mut measure))
+        };
+        self.content.paint(Self::content_bounds(bounds, bar.size.height), context);
         Rectangle::new()
             .color(RectangleColor::Custom(context.theme.colors.surface_subtle))
             .paint(bar, context);
 
-        for (menu, menu_bounds) in self
-            .menus
-            .iter()
-            .zip(self.menu_bounds(bounds, context.theme))
-        {
+        for (index, (menu, menu_bounds)) in self.menus.iter().zip(menu_bounds).enumerate() {
             let mut accessibility =
                 AccessibilityNode::new(AccessibilityRole::MenuItem, menu_bounds);
             accessibility.label = Some(menu.title.clone());
             accessibility.focusable = true;
+            accessibility.focused = self.focused_menu.get() == Some(index);
+            if accessibility.focused {
+                let width = context.theme.button.focus_ring_width;
+                let color = context.theme.button.focus_ring
+                    .contrasting_outline_on(context.theme.colors.surface_subtle);
+                Rectangle::new()
+                    .color(RectangleColor::Custom(Color::TRANSPARENT))
+                    .radius(CornerRadius::Small)
+                    .shadow(ShadowStyle::None)
+                    .border(BorderStyle::custom(color, width))
+                    .paint(menu_bounds, context);
+            }
             context.record_accessibility(accessibility);
             let line_height = context.typography.style(TextRole::Label).line_height
                 * context.text_measurer.font_scale();
@@ -449,9 +460,7 @@ impl<Content: View> View for ApplicationMenuBar<Content> {
                 menu_bounds.size.width,
                 line_height.min(menu_bounds.size.height),
             );
-            Text::label(menu.title.clone())
-                .alignment(TextAlignment::Center)
-                .paint(text_bounds, context);
+            Self::menu_title(menu).paint(text_bounds, context);
         }
     }
 
@@ -490,8 +499,32 @@ impl<Content: View> View for ApplicationMenuBar<Content> {
             return EventResult::Consumed;
         }
 
-        let bar = Self::bar_bounds(bounds, context.theme());
+        let height = Self::bar_height(&context.measure_context()).min(bounds.size.height);
+        let bar = Self::bar_bounds(bounds, height);
         match event {
+            ViewEvent::KeyboardFocusRequested { bounds: target } => {
+                let focused = target.and_then(|target| self.menu_bounds(bar, &mut context.measure_context())
+                    .iter().position(|rect| *rect == target));
+                if self.focused_menu.replace(focused) != focused {
+                    context.request_redraw_in(bar);
+                }
+                if focused.is_some() {
+                    return EventResult::Consumed;
+                }
+            }
+            ViewEvent::FocusChanged { focused: false } => {
+                if self.focused_menu.take().is_some() {
+                    context.request_redraw_in(bar);
+                }
+            }
+            ViewEvent::KeyPressed { key: Key::Enter | Key::Space, .. } => {
+                if let Some(index) = self.focused_menu.get()
+                    && let Some(anchor) = self.menu_bounds(bar, &mut context.measure_context()).get(index)
+                {
+                    self.show_menu(index, *anchor, context);
+                    return EventResult::Consumed;
+                }
+            }
             ViewEvent::PointerMoved { position } if bar.contains(*position) => {
                 return EventResult::Consumed;
             }
@@ -499,20 +532,17 @@ impl<Content: View> View for ApplicationMenuBar<Content> {
                 position,
                 button: PointerButton::Primary,
             } if bar.contains(*position) => {
-                if let Some(index) = self.menu_at(bounds, *position, context.theme()) {
-                    let menu_bounds = self.menu_bounds(bounds, context.theme())[index];
-                    self.show_menu(index, menu_bounds, context);
+                let menus = self.menu_bounds(bar, &mut context.measure_context());
+                if let Some((index, rect)) = menus.iter().enumerate().find(|(_, rect)| rect.contains(*position)) {
+                    self.show_menu(index, *rect, context);
                 }
                 return EventResult::Consumed;
             }
             _ => {}
         }
 
-        self.content.handle_event(
-            Self::content_bounds(bounds, context.theme()),
-            event,
-            context,
-        )
+        self.content
+            .handle_event(Self::content_bounds(bounds, height), event, context)
     }
 }
 
@@ -520,6 +550,51 @@ impl<Content: View> View for ApplicationMenuBar<Content> {
 mod tests {
     use super::*;
     use viewkit::typography::TextMeasurer;
+
+    #[test]
+    fn menu_layout_measures_real_glyphs_and_allocates_room_for_larger_text() {
+        let mut text = TextMeasurer::new();
+        let theme = Theme::LIGHT;
+        let bar = ApplicationMenuBar::new(Rectangle::new())
+            .menu(ApplicationMenu::new("iiiiiiiiiiii"))
+            .menu(ApplicationMenu::new("WWWWWWWWWWWW"))
+            .menu(ApplicationMenu::new("ファイルとフォルダー"));
+        let bounds = Rect::new(0.0, 0.0, 640.0, 320.0);
+        let mut context = MeasureContext { theme: &theme, typography: &theme.typography, text_measurer: &mut text };
+        let original_height = ApplicationMenuBar::<Rectangle>::bar_height(&context);
+        let original = bar.menu_bounds(ApplicationMenuBar::<Rectangle>::bar_bounds(bounds, original_height), &mut context);
+        assert!(original[1].size.width > original[0].size.width);
+        let mut enlarged_type = theme.typography;
+        enlarged_type.label.size *= 1.8;
+        enlarged_type.label.line_height *= 1.8;
+        context.typography = &enlarged_type;
+        let larger_height = ApplicationMenuBar::<Rectangle>::bar_height(&context);
+        let larger = bar.menu_bounds(ApplicationMenuBar::<Rectangle>::bar_bounds(bounds, larger_height), &mut context);
+        assert!(larger_height > original_height && larger[2].size.width > original[2].size.width);
+        assert_eq!(larger[2].origin.x, larger[1].origin.x + larger[1].size.width);
+        assert!(larger[2].origin.x + larger[2].size.width <= bounds.size.width);
+    }
+
+    #[test]
+    fn keyboard_activates_the_same_menu_anchor_as_pointer_input() {
+        let mut text = TextMeasurer::new();
+        let theme = Theme::LIGHT;
+        let bounds = Rect::new(0.0, 0.0, 600.0, 320.0);
+        let bar = ApplicationMenuBar::new(Rectangle::new())
+            .menu(ApplicationMenu::new("ファイル").item(ApplicationMenuItem::new("開く", || {})));
+        let mut context = EventContext::new(&theme, &theme.typography, &mut text);
+        let mut measure = context.measure_context();
+        let height = ApplicationMenuBar::<Rectangle>::bar_height(&measure);
+        let item = bar.menu_bounds(ApplicationMenuBar::<Rectangle>::bar_bounds(bounds, height), &mut measure)[0];
+        assert_eq!(bar.handle_event(bounds, &ViewEvent::KeyboardFocusRequested { bounds: Some(item) }, &mut context),
+                   EventResult::Consumed);
+        assert_eq!(bar.focused_menu.get(), Some(0));
+        assert_eq!(bar.handle_event(bounds, &ViewEvent::KeyPressed { key: Key::Enter, modifiers: KeyModifiers::default() }, &mut context),
+                   EventResult::Consumed);
+        let request = context.take_context_menu_request().unwrap();
+        assert_eq!(request.position, Point::new(item.origin.x, item.origin.y + item.size.height));
+        assert_eq!(request.items[0].label, "開く");
+    }
 
     #[test]
     fn shortcut_invokes_enabled_item() {
@@ -601,7 +676,7 @@ mod tests {
     fn menu_bar_reserves_space_above_content() {
         let theme = Theme::LIGHT;
         let bounds = Rect::new(0.0, 0.0, 800.0, 600.0);
-        let content = ApplicationMenuBar::<Text>::content_bounds(bounds, &theme);
+        let content = ApplicationMenuBar::<Text>::content_bounds(bounds, theme.layout.compact_control_height);
         assert_eq!(content.origin.y, theme.layout.compact_control_height);
         assert_eq!(
             content.size.height,
