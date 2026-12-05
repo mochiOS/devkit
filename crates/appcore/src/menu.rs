@@ -15,6 +15,8 @@ use viewkit::platform::{Key, KeyModifiers, PointerButton};
 use viewkit::prelude::*;
 use viewkit::view::{Constraints, MeasureContext, PaintContext};
 
+use crate::localization::Language;
+
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 type Callback = Rc<RefCell<Box<dyn FnMut()>>>;
@@ -214,32 +216,36 @@ impl ApplicationMenu {
     /// Each item is validated by the currently focused ViewKit control, so
     /// unavailable operations are disabled without application-specific state.
     pub fn standard_edit() -> Self {
-        Self::new("Edit")
+        Self::standard_edit_in(Language::current())
+    }
+
+    fn standard_edit_in(language: Language) -> Self {
+        Self::new(language.text("Edit", "編集"))
             .item(
-                ApplicationMenuItem::command("Undo", commands::UNDO)
+                ApplicationMenuItem::command(language.text("Undo", "取り消す"), commands::UNDO)
                     .shortcut(MenuShortcut::command('z', "Ctrl+Z")),
             )
             .item(
-                ApplicationMenuItem::command("Redo", commands::REDO)
+                ApplicationMenuItem::command(language.text("Redo", "やり直す"), commands::REDO)
                     .shortcut(MenuShortcut::command('z', "Ctrl+Shift+Z").shift()),
             )
             .separator()
             .item(
-                ApplicationMenuItem::command("Cut", commands::CUT)
+                ApplicationMenuItem::command(language.text("Cut", "切り取り"), commands::CUT)
                     .shortcut(MenuShortcut::command('x', "Ctrl+X")),
             )
             .item(
-                ApplicationMenuItem::command("Copy", commands::COPY)
+                ApplicationMenuItem::command(language.text("Copy", "コピー"), commands::COPY)
                     .shortcut(MenuShortcut::command('c', "Ctrl+C")),
             )
             .item(
-                ApplicationMenuItem::command("Paste", commands::PASTE)
+                ApplicationMenuItem::command(language.text("Paste", "貼り付け"), commands::PASTE)
                     .shortcut(MenuShortcut::command('v', "Ctrl+V")),
             )
-            .item(ApplicationMenuItem::command("Delete", commands::DELETE))
+            .item(ApplicationMenuItem::command(language.text("Delete", "削除"), commands::DELETE))
             .separator()
             .item(
-                ApplicationMenuItem::command("Select All", commands::SELECT_ALL)
+                ApplicationMenuItem::command(language.text("Select All", "すべて選択"), commands::SELECT_ALL)
                     .shortcut(MenuShortcut::command('a', "Ctrl+A")),
             )
     }
@@ -551,7 +557,7 @@ mod tests {
 
     #[test]
     fn standard_edit_menu_exposes_the_complete_responder_command_set() {
-        let menu = ApplicationMenu::standard_edit();
+        let menu = ApplicationMenu::standard_edit_in(Language::English);
         let theme = Theme::LIGHT;
         let mut text_measurer = TextMeasurer::new();
         let context = EventContext::new(&theme, &theme.typography, &mut text_measurer);
@@ -574,6 +580,21 @@ mod tests {
                 "Select All    Ctrl+A",
             ]
         );
+    }
+
+    #[test]
+    fn japanese_edit_menu_keeps_the_standard_shortcuts() {
+        let menu = ApplicationMenu::standard_edit_in(Language::Japanese);
+        assert_eq!(menu.title, "編集");
+        let theme = Theme::LIGHT;
+        let mut text_measurer = TextMeasurer::new();
+        let context = EventContext::new(&theme, &theme.typography, &mut text_measurer);
+        let labels = menu.popup_items(&context).into_iter()
+            .filter(|item| !item.separator).map(|item| item.label).collect::<Vec<_>>();
+        assert_eq!(labels, [
+            "取り消す    Ctrl+Z", "やり直す    Ctrl+Shift+Z", "切り取り    Ctrl+X",
+            "コピー    Ctrl+C", "貼り付け    Ctrl+V", "削除", "すべて選択    Ctrl+A",
+        ]);
     }
 
     #[test]

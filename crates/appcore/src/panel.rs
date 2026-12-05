@@ -21,6 +21,7 @@ mod preview;
 
 use crate::Alert;
 use crate::content_type::ContentType;
+use crate::localization::Language;
 
 fn uses_system_panel() -> bool {
     cfg!(target_os = "mochios") && std::env::var_os("MOCHIOS_SYSTEM_FILE_PANEL").is_none()
@@ -42,8 +43,14 @@ pub struct SavePanelOptions {
 
 impl Default for SavePanelOptions {
     fn default() -> Self {
+        Self::for_language(Language::current())
+    }
+}
+
+impl SavePanelOptions {
+    fn for_language(language: Language) -> Self {
         Self {
-            title: String::from("Save As"),
+            title: language.text("Save As", "名前を付けて保存").into(),
             suggested_name: String::from("Untitled"),
             initial_directory: None,
             root_directory: None,
@@ -63,8 +70,14 @@ pub struct OpenPanelOptions {
 
 impl Default for OpenPanelOptions {
     fn default() -> Self {
+        Self::for_language(Language::current())
+    }
+}
+
+impl OpenPanelOptions {
+    fn for_language(language: Language) -> Self {
         Self {
-            title: String::from("Open"),
+            title: language.text("Open", "開く").into(),
             initial_directory: None,
             root_directory: None,
             allowed_content_types: Vec::new(),
@@ -86,6 +99,7 @@ enum Mode {
 }
 
 struct PanelState {
+    language: Language,
     visible: Cell<bool>,
     mode: Mode,
     root: PathBuf,
@@ -106,16 +120,17 @@ struct PanelState {
 }
 
 impl PanelState {
+    fn show_error(&self, english: &str, japanese: &str) {
+        *self.error.borrow_mut() = Some(self.language.text(english, japanese).into());
+    }
+
     fn navigate(&self, path: &Path) {
         let Ok(path) = fs::canonicalize(path) else {
-            *self.error.borrow_mut() =
-                Some(String::from("The selected folder is no longer available."));
+            self.show_error("The selected folder is no longer available.", "選択したフォルダーを利用できません。");
             return;
         };
         if !path.starts_with(&self.root) || !path.is_dir() {
-            *self.error.borrow_mut() = Some(String::from(
-                "This folder is outside the permitted location.",
-            ));
+            self.show_error("This folder is outside the permitted location.", "このフォルダーは許可された場所の外にあります。");
             return;
         }
         *self.directory.borrow_mut() = path.clone();
@@ -155,12 +170,11 @@ impl PanelState {
         let destination = match self.mode {
             Mode::Open => {
                 let Some(index) = self.selected.get() else {
-                    *self.error.borrow_mut() = Some(String::from("Select a file to open."));
+                    self.show_error("Select a file to open.", "開くファイルを選択してください。");
                     return;
                 };
                 let Some(entry) = self.entries.borrow().get(index).cloned() else {
-                    *self.error.borrow_mut() =
-                        Some(String::from("The selected file is no longer available."));
+                    self.show_error("The selected file is no longer available.", "選択したファイルを利用できません。");
                     return;
                 };
                 if entry.directory {
@@ -168,13 +182,11 @@ impl PanelState {
                     return;
                 }
                 let Ok(path) = fs::canonicalize(&entry.path) else {
-                    *self.error.borrow_mut() =
-                        Some(String::from("The selected file is no longer available."));
+                    self.show_error("The selected file is no longer available.", "選択したファイルを利用できません。");
                     return;
                 };
                 if !path.starts_with(&self.root) || !path.is_file() {
-                    *self.error.borrow_mut() =
-                        Some(String::from("This file cannot be opened from here."));
+                    self.show_error("This file cannot be opened from here.", "この場所からファイルを開けません。");
                     return;
                 }
                 path
@@ -185,24 +197,20 @@ impl PanelState {
                 let filename = self.name.value();
                 let filename = filename.trim();
                 if !valid_file_name(filename) {
-                    *self.error.borrow_mut() = Some(String::from("Enter a valid file name."));
+                    self.show_error("Enter a valid file name.", "有効なファイル名を入力してください。");
                     return;
                 }
                 let Ok(directory) = fs::canonicalize(self.directory.borrow().as_path()) else {
-                    *self.error.borrow_mut() =
-                        Some(String::from("The selected folder is no longer available."));
+                    self.show_error("The selected folder is no longer available.", "選択したフォルダーを利用できません。");
                     return;
                 };
                 if !directory.starts_with(&self.root) {
-                    *self.error.borrow_mut() = Some(String::from(
-                        "This folder is outside the permitted location.",
-                    ));
+                    self.show_error("This folder is outside the permitted location.", "このフォルダーは許可された場所の外にあります。");
                     return;
                 }
                 let destination = directory.join(filename);
                 if destination.is_dir() {
-                    *self.error.borrow_mut() =
-                        Some(String::from("A folder already uses this name."));
+                    self.show_error("A folder already uses this name.", "同じ名前のフォルダーが既にあります。");
                     return;
                 }
                 if confirms_replacement
@@ -210,9 +218,7 @@ impl PanelState {
                     && self.pending_replace.borrow().as_ref() != Some(&destination)
                 {
                     *self.pending_replace.borrow_mut() = Some(destination);
-                    *self.error.borrow_mut() = Some(String::from(
-                        "A file already uses this name. Select Save again to replace it.",
-                    ));
+                    self.show_error("A file already uses this name. Select Save again to replace it.", "同じ名前のファイルが既にあります。置き換えるにはもう一度「保存」を選択してください。");
                     return;
                 }
                 destination
@@ -231,7 +237,7 @@ impl PanelState {
             Ok(()) => self.dismiss(),
             Err(error) => self
                 .alert
-                .present_error(operation_error_title(self.mode), error),
+                .present_error(operation_error_title(self.mode, self.language), error),
         }
     }
 }
@@ -260,7 +266,6 @@ struct Geometry {
 impl FilePanel {
     fn new(
         title: String,
-        accept_label: &'static str,
         mode: Mode,
         suggested_name: String,
         initial_directory: Option<PathBuf>,
@@ -269,6 +274,7 @@ impl FilePanel {
         handler: impl Fn(&Path) -> Result<(), String> + 'static,
         cancel_handler: Option<Rc<CancelHandler>>,
     ) -> Self {
+        let language = Language::current();
         let system_panel = uses_system_panel();
         let root = if system_panel {
             root_directory.or_else(|| std::env::var_os("HOME").map(PathBuf::from)).unwrap_or_else(|| PathBuf::from("/"))
@@ -282,6 +288,7 @@ impl FilePanel {
         let name = TextFieldInteractionState::new();
         name.set_value(suggested_name);
         let state = Rc::new(PanelState {
+            language,
             visible: Cell::new(false),
             mode,
             root: root.clone(),
@@ -302,7 +309,7 @@ impl FilePanel {
         });
 
         let up_state = Rc::clone(&state);
-        let up = Button::new("Up")
+        let up = Button::new(language.text("Up", "上へ"))
             .size(ButtonSize::Small)
             .style(ButtonStyle::Ghost)
             .on_click(move || {
@@ -317,19 +324,23 @@ impl FilePanel {
                 }
             });
         let cancel_state = Rc::clone(&state);
-        let cancel = Button::new("Cancel")
+        let cancel = Button::new(language.text("Cancel", "キャンセル"))
             .size(ButtonSize::Small)
             .style(ButtonStyle::Standard)
             .on_click(move || cancel_state.cancel());
         let accept_state = Rc::clone(&state);
-        let accept = Button::new(accept_label)
+        let accept = Button::new(match mode {
+            Mode::Open => language.text("Open", "開く"),
+            Mode::Save { .. } => language.text("Save", "保存"),
+        })
             .size(ButtonSize::Small)
             .style(ButtonStyle::Accent)
             .on_click(move || accept_state.accept());
 
         Self {
             title,
-            name_field: TextField::with_interaction(name).placeholder("File name"),
+            name_field: TextField::with_interaction(name)
+                .placeholder(language.text("File name", "ファイル名")),
             state,
             up,
             cancel,
@@ -350,7 +361,7 @@ impl FilePanel {
             if let Err(error) = preview::show(self) {
                 self.state
                     .alert
-                    .present_error(operation_error_title(self.state.mode), error);
+                    .present_error(operation_error_title(self.state.mode, self.state.language), error);
             }
             return;
         }
@@ -366,8 +377,7 @@ impl FilePanel {
         let executable = match std::env::var("MOCHI_EXECUTABLE_PATH") {
             Ok(path) => path,
             Err(_) => {
-                *self.state.error.borrow_mut() =
-                    Some(String::from("Application identity is unavailable."));
+                self.state.show_error("Application identity is unavailable.", "アプリの識別情報を取得できません。");
                 return;
             }
         };
@@ -404,11 +414,11 @@ impl FilePanel {
             }
             Err(error) => {
                 self.state.alert.present_error(
-                    operation_error_title(self.state.mode),
-                    format!(
-                        "The system file panel could not be opened (error {}).",
-                        error.raw()
-                    ),
+                    operation_error_title(self.state.mode, self.state.language),
+                    match self.state.language {
+                        Language::English => format!("The system file panel could not be opened (error {}).", error.raw()),
+                        Language::Japanese => format!("システムのファイル選択画面を開けませんでした（エラー {}）。", error.raw()),
+                    },
                 );
                 return;
             }
@@ -428,8 +438,11 @@ impl FilePanel {
             Ok(()) => {
                 if mochi_user_platform::workspace::file_panel_finish(token, true).is_err() {
                     self.state.alert.present_error(
-                        operation_error_title(self.state.mode),
-                        "The system file panel could not finish the operation.",
+                        operation_error_title(self.state.mode, self.state.language),
+                        self.state.language.text(
+                            "The system file panel could not finish the operation.",
+                            "ファイル選択画面で操作を完了できませんでした。",
+                        ),
                     );
                 }
             }
@@ -440,14 +453,17 @@ impl FilePanel {
                 );
                 if reported.is_err() {
                     self.state.alert.present_error(
-                        operation_error_title(self.state.mode),
-                        "The system file panel could not finish the operation.",
+                        operation_error_title(self.state.mode, self.state.language),
+                        self.state.language.text(
+                            "The system file panel could not finish the operation.",
+                            "ファイル選択画面で操作を完了できませんでした。",
+                        ),
                     );
                     return;
                 }
                 self.state
                     .alert
-                    .present_error(operation_error_title(self.state.mode), error);
+                    .present_error(operation_error_title(self.state.mode, self.state.language), error);
             }
         }
     }
@@ -468,7 +484,7 @@ impl FilePanel {
         self.state.visible.get() || self.state.alert.is_visible()
     }
 
-    fn geometry(&self, bounds: Rect) -> Geometry {
+    fn geometry(&self, bounds: Rect, context: &mut MeasureContext<'_>) -> Geometry {
         let width = (bounds.size.width - 64.0).clamp(420.0, 680.0);
         let height = (bounds.size.height - 64.0).clamp(360.0, 520.0);
         let dialog = Rect::new(
@@ -479,10 +495,18 @@ impl FilePanel {
         );
         let inset = 20.0;
         let top = dialog.origin.y + 54.0;
-        let up = Rect::new(dialog.origin.x + inset, top, 56.0, 30.0);
-        let location = Rect::new(dialog.origin.x + 88.0, top, width - 108.0, 30.0);
+        let control_constraints = Constraints::loose(Size::new(width * 0.36, 36.0));
+        let up_width = self.up.measure(control_constraints, context).width.max(56.0);
+        let up = Rect::new(dialog.origin.x + inset, top, up_width, 30.0);
+        let location_left = up.origin.x + up_width + 12.0;
+        let right = dialog.origin.x + width - inset;
+        let location = Rect::new(location_left, top, right - location_left, 30.0);
         let has_name = self.state.mode != Mode::Open;
         let bottom_controls_y = dialog.origin.y + height - 86.0;
+        let accept_width = self.accept.measure(control_constraints, context).width.max(80.0);
+        let cancel_width = self.cancel.measure(control_constraints, context).width.max(76.0);
+        let accept = Rect::new(right - accept_width, bottom_controls_y, accept_width, 32.0);
+        let cancel = Rect::new(accept.origin.x - 12.0 - cancel_width, bottom_controls_y, cancel_width, 32.0);
         let list_bottom = if has_name {
             bottom_controls_y - 12.0
         } else {
@@ -498,7 +522,7 @@ impl FilePanel {
             Rect::new(
                 dialog.origin.x + inset,
                 bottom_controls_y,
-                width - 236.0,
+                cancel.origin.x - dialog.origin.x - inset - 28.0,
                 32.0,
             )
         });
@@ -513,19 +537,14 @@ impl FilePanel {
             location,
             list,
             name,
-            error: Rect::new(dialog.origin.x + inset, error_y, width - 220.0, 22.0),
-            cancel: Rect::new(
-                dialog.origin.x + width - 188.0,
-                bottom_controls_y,
-                76.0,
-                32.0,
+            error: Rect::new(
+                dialog.origin.x + inset,
+                error_y,
+                if has_name { width - inset * 2.0 } else { cancel.origin.x - dialog.origin.x - inset - 12.0 },
+                36.0,
             ),
-            accept: Rect::new(
-                dialog.origin.x + width - 100.0,
-                bottom_controls_y,
-                80.0,
-                32.0,
-            ),
+            cancel,
+            accept,
         }
     }
 }
@@ -540,7 +559,11 @@ impl View for FilePanel {
             self.state.alert.paint(bounds, context);
             return;
         }
-        let geometry = self.geometry(bounds);
+        let geometry = self.geometry(bounds, &mut MeasureContext {
+            theme: context.theme,
+            typography: context.typography,
+            text_measurer: context.text_measurer,
+        });
         Rectangle::new()
             .color(RectangleColor::Custom(context.theme.dialog.backdrop))
             .paint(bounds, context);
@@ -626,7 +649,7 @@ impl View for FilePanel {
         if self.state.alert.is_visible() {
             return self.state.alert.handle_event(bounds, event, context);
         }
-        let geometry = self.geometry(bounds);
+        let geometry = self.geometry(bounds, &mut context.measure_context());
         if matches!(
             event,
             ViewEvent::KeyPressed {
@@ -721,10 +744,10 @@ impl View for FilePanel {
     }
 }
 
-fn operation_error_title(mode: Mode) -> &'static str {
+fn operation_error_title(mode: Mode, language: Language) -> &'static str {
     match mode {
-        Mode::Open => "The document could not be opened.",
-        Mode::Save { .. } => "The document could not be saved.",
+        Mode::Open => language.text("The document could not be opened.", "書類を開けませんでした。"),
+        Mode::Save { .. } => language.text("The document could not be saved.", "書類を保存できませんでした。"),
     }
 }
 
@@ -757,7 +780,6 @@ impl SavePanel {
     ) -> Self {
         Self(Rc::new(FilePanel::new(
             options.title,
-            "Save",
             Mode::Save {
                 confirms_replacement: options.confirms_replacement,
             },
@@ -846,7 +868,6 @@ impl OpenPanel {
     ) -> Self {
         Self(Rc::new(FilePanel::new(
             options.title,
-            "Open",
             Mode::Open,
             String::new(),
             options.initial_directory,
@@ -962,6 +983,19 @@ fn valid_file_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_panel_default_titles_and_errors_follow_the_language() {
+        assert_eq!(OpenPanelOptions::for_language(Language::English).title, "Open");
+        assert_eq!(OpenPanelOptions::for_language(Language::Japanese).title, "開く");
+        let save = SavePanelOptions::for_language(Language::Japanese);
+        assert_eq!(save.title, "名前を付けて保存");
+        assert_eq!(save.suggested_name, "Untitled");
+        assert!(save.confirms_replacement);
+        assert_eq!(operation_error_title(Mode::Open, Language::Japanese), "書類を開けませんでした。");
+        assert_eq!(operation_error_title(Mode::Save { confirms_replacement: true }, Language::Japanese),
+                   "書類を保存できませんでした。");
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
 
     pub(super) fn temporary_directory(name: &str) -> PathBuf {
