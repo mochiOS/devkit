@@ -50,6 +50,8 @@ struct Application {
     root: PathBuf,
     id: String,
     name: String,
+    vendor: Option<String>,
+    icon: Option<String>,
     roles: u16,
     extensions: Vec<String>,
     types: Vec<String>,
@@ -58,6 +60,49 @@ struct Application {
     entry: PathBuf,
     thumbnail: bool,
     preview: bool,
+}
+
+/// インストール済みアプリの宣言を参照します。
+pub struct InstalledApplication<'a>(&'a Application);
+
+impl InstalledApplication<'_> {
+    /// アプリの識別子。
+    pub fn bundle_id(&self) -> &str {
+        &self.0.id
+    }
+
+    /// アプリの表示名。
+    pub fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    /// 宣言された開発元。
+    pub fn vendor(&self) -> Option<&str> {
+        self.0.vendor.as_deref()
+    }
+
+    /// バンドル内の実行ファイル。
+    pub fn executable(&self) -> &Path {
+        &self.0.entry
+    }
+
+    /// アプリが宣言した拡張子一覧。
+    pub fn document_extensions(&self) -> &[String] {
+        &self.0.extensions
+    }
+
+    /// アプリが宣言した文書操作。
+    pub fn document_roles(&self) -> Option<AssociationRoles> {
+        AssociationRoles::from_bits(self.0.roles)
+    }
+
+    /// アプリ自身のアイコンを、宣言されたリソースから読み取ります。
+    pub fn icon(&self) -> Result<Option<DocumentIcon>> {
+        match &self.0.icon {
+            Some(resource) => read_icon(self.0, resource),
+            None => Ok(None),
+        }
+    }
 }
 
 /// インストール済みアプリの宣言を一度読み取るアイコン解決器。
@@ -119,6 +164,11 @@ impl DocumentIconResolver {
         Ok(Self { applications })
     }
 
+    /// 同梱と追加インストール済みのアプリの宣言を表示名順に返します。
+    pub fn installed_applications(&self) -> impl Iterator<Item = InstalledApplication<'_>> {
+        self.applications.iter().map(InstalledApplication)
+    }
+
     /// ファイルの拡張子・内容型・操作ロールから、関連付け先のアイコンを取得します。
     /// mochiOSでは既存の関連付けAPIを使うため `file-association.read` も必要です。
     /// 拡張子別の画像、内容型別の画像、汎用文書画像、アプリアイコンの順に選びます。
@@ -160,37 +210,7 @@ impl DocumentIconResolver {
         let Some(resource) = resource else {
             return Ok(None);
         };
-        let format = match Path::new(resource)
-            .extension()
-            .and_then(|value| value.to_str())
-        {
-            Some("svg") => DocumentIconFormat::Svg,
-            Some("png") => DocumentIconFormat::Png,
-            _ => return Ok(None),
-        };
-        let root = fs::canonicalize(&app.root).map_err(io_error)?;
-        let path = fs::canonicalize(root.join(resource)).map_err(io_error)?;
-        if !path.starts_with(&root) {
-            return Err(Error::InvalidArgument);
-        }
-        let bytes = read_limited(&path, MAX_ICON).map_err(io_error)?;
-        if format == DocumentIconFormat::Png {
-            if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR"
-            {
-                return Err(Error::InvalidArgument);
-            }
-            let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
-            let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
-            if width == 0 || height == 0 || width > 1024 || height > 1024 {
-                return Err(Error::InvalidArgument);
-            }
-        }
-        Ok(Some(DocumentIcon {
-            bundle_id: app.id.clone(),
-            resource: resource.clone(),
-            format,
-            bytes,
-        }))
+        read_icon(app, resource)
     }
     fn provider(
         &self,
@@ -275,6 +295,40 @@ impl DocumentIconResolver {
             .filter(|app| app.thumbnail)
             .map(|app| super::thumbnail::ThumbnailProvider::new(app.id.clone(), app.entry.clone())))
     }
+}
+
+fn read_icon(app: &Application, resource: &str) -> Result<Option<DocumentIcon>> {
+    let format = match Path::new(resource)
+        .extension()
+        .and_then(|value| value.to_str())
+    {
+        Some("svg") => DocumentIconFormat::Svg,
+        Some("png") => DocumentIconFormat::Png,
+        _ => return Ok(None),
+    };
+    let root = fs::canonicalize(&app.root).map_err(io_error)?;
+    let path = fs::canonicalize(root.join(resource)).map_err(io_error)?;
+    if !path.starts_with(&root) {
+        return Err(Error::InvalidArgument);
+    }
+    let bytes = read_limited(&path, MAX_ICON).map_err(io_error)?;
+    if format == DocumentIconFormat::Png {
+        if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR"
+        {
+            return Err(Error::InvalidArgument);
+        }
+        let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        if width == 0 || height == 0 || width > 1024 || height > 1024 {
+            return Err(Error::InvalidArgument);
+        }
+    }
+    Ok(Some(DocumentIcon {
+        bundle_id: app.id.clone(),
+        resource: resource.to_owned(),
+        format,
+        bytes,
+    }))
 }
 
 fn io_error(error: std::io::Error) -> Error {
@@ -386,21 +440,23 @@ fn parse_application(root: &Path) -> Option<Application> {
             });
         }
     }
+    let icon = table
+        .get("icon")
+        .and_then(toml::Value::as_str)
+        .filter(|value| allowed(value))
+        .map(str::to_owned);
     let fallback = table
         .get("document_icon")
         .and_then(toml::Value::as_str)
         .filter(|value| allowed(value))
-        .or_else(|| {
-            table
-                .get("icon")
-                .and_then(toml::Value::as_str)
-                .filter(|value| allowed(value))
-        })
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or_else(|| icon.clone());
     Some(Application {
         root: root.to_owned(),
         id,
         name,
+        vendor: package.get("vendor").and_then(toml::Value::as_str).map(str::to_owned),
+        icon,
         roles,
         extensions,
         types,
@@ -449,6 +505,7 @@ mod tests {
 [package]
 id = "org.example.editor"
 name = "Editor"
+vendor = "Example"
 [application]
 entry = "entry.elf"
 resources = ["icons/default.svg", "icons/rust.svg", "icons/mime.svg", "icons/image.png"]
@@ -473,6 +530,32 @@ document_roles = ["view", "edit"]
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn installed_catalog_combines_roots_without_shadowing_system_apps() {
+        let fixture = Fixture::new();
+        let system = fixture.app("system/Editor.app", "icon = \"icons/default.svg\"");
+        fixture.app("user/Shadow.app", "");
+        let added = fixture.app("user/Viewer.app", "");
+        let manifest = added.join("manifest.toml");
+        let text = fs::read_to_string(&manifest).unwrap()
+            .replace("org.example.editor", "org.example.viewer")
+            .replace("name = \"Editor\"", "name = \"Viewer\"");
+        fs::write(&manifest, text).unwrap();
+
+        let catalog =
+            DocumentIconResolver::from_roots(&[fixture.0.join("system"), fixture.0.join("user")])
+                .unwrap();
+        let apps = catalog.installed_applications().collect::<Vec<_>>();
+        assert_eq!(apps.iter().map(InstalledApplication::name).collect::<Vec<_>>(), ["Editor", "Viewer"]);
+        assert_eq!(apps[0].bundle_id(), "org.example.editor");
+        assert_eq!(apps[0].vendor(), Some("Example"));
+        assert_eq!(apps[0].executable(), system.join("entry.elf"));
+        assert_eq!(apps[0].document_extensions(), ["rs", "txt", "png"]);
+        assert_eq!(apps[0].document_roles(), Some(AssociationRoles::ALL));
+        assert_eq!(apps[0].icon().unwrap().unwrap().data(), b"default");
+        assert!(apps[1].icon().unwrap().is_none());
     }
 
     #[test]

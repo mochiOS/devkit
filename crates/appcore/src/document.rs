@@ -12,7 +12,7 @@ mod icons;
 pub mod thumbnail;
 #[cfg(any(target_os = "linux", target_os = "mochios"))]
 pub mod preview;
-pub use icons::{DocumentIcon, DocumentIconFormat, DocumentIconResolver};
+pub use icons::{DocumentIcon, DocumentIconFormat, DocumentIconResolver, InstalledApplication};
 
 #[cfg(feature = "ui")]
 use std::path::PathBuf;
