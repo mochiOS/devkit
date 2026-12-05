@@ -12,6 +12,7 @@ pub mod bundle;
 pub mod process;
 pub use bundle::{Bundle, ResourceDirectory};
 pub mod keychain;
+pub mod localization;
 pub mod content_type;
 #[cfg(feature = "ui")]
 pub mod control_center;
