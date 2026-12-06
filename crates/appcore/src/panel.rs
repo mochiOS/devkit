@@ -372,14 +372,27 @@ impl FilePanel {
         self.state.visible.set(true);
     }
 
+    #[cfg(any(target_os = "mochios", test))]
+    fn require_system_panel_identity<'a>(&self, executable: Option<&'a str>) -> Option<&'a str> {
+        if let Some(executable) = executable.filter(|path| !path.is_empty()) {
+            return Some(executable);
+        }
+
+        self.state.alert.present_error(
+            operation_error_title(self.state.mode, self.state.language),
+            self.state.language.text(
+                "Application identity is unavailable.",
+                "アプリの識別情報を取得できません。",
+            ),
+        );
+        None
+    }
+
     #[cfg(target_os = "mochios")]
     fn show_system_panel(&self) {
-        let executable = match std::env::var("MOCHI_EXECUTABLE_PATH") {
-            Ok(path) => path,
-            Err(_) => {
-                self.state.show_error("Application identity is unavailable.", "アプリの識別情報を取得できません。");
-                return;
-            }
+        let executable = std::env::var("MOCHI_EXECUTABLE_PATH").ok();
+        let Some(executable) = self.require_system_panel_identity(executable.as_deref()) else {
+            return;
         };
         let directory = self.state.directory.borrow().to_string_lossy().into_owned();
         let allowed_content_types = self.state.allowed_content_types.borrow();
@@ -401,7 +414,7 @@ impl FilePanel {
                 initial_directory: &directory,
                 suggested_name: &suggested_name,
                 allowed_content_types: &content_types,
-                executable: &executable,
+                executable,
             },
         ) {
             Ok(selection) => selection,
@@ -999,6 +1012,26 @@ mod tests {
         assert_eq!(operation_error_title(Mode::Save { confirms_replacement: true }, Language::Japanese),
                    "書類を保存できませんでした。");
     }
+    #[test]
+    fn missing_system_panel_identity_presents_a_visible_alert_for_open_and_save() {
+        let open = OpenPanel::new(OpenPanelOptions::default(), |_| Ok(()));
+        let save = SavePanel::new(SavePanelOptions::default(), |_| Ok(()));
+        for panel in [open.0, save.0] {
+            assert_eq!(
+                panel.require_system_panel_identity(Some("/system/applications/Test.app/entry.elf")),
+                Some("/system/applications/Test.app/entry.elf"),
+            );
+            assert!(!panel.is_visible());
+            for missing in [None, Some("")] {
+                assert_eq!(panel.require_system_panel_identity(missing), None);
+                assert!(panel.is_visible());
+                assert!(panel.state.alert.is_visible());
+                assert!(!panel.state.visible.get());
+                panel.state.alert.dismiss();
+            }
+        }
+    }
+
     use std::time::{SystemTime, UNIX_EPOCH};
 
     pub(super) fn temporary_directory(name: &str) -> PathBuf {
