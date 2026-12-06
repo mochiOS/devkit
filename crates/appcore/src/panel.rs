@@ -649,6 +649,9 @@ impl View for FilePanel {
         if self.state.alert.is_visible() {
             return self.state.alert.handle_event(bounds, event, context);
         }
+        if !self.state.visible.get() {
+            return EventResult::Ignored;
+        }
         let geometry = self.geometry(bounds, &mut context.measure_context());
         if matches!(
             event,
@@ -1069,6 +1072,65 @@ mod tests {
 
         assert!(panel.0.state.alert.is_visible());
         assert!(panel.0.state.visible.get());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hidden_file_panels_leave_the_underlying_open_button_clickable() {
+        use viewkit::typography::TextMeasurer;
+
+        let root = temporary_directory("panel-input");
+        let bounds = Rect::new(0.0, 0.0, 640.0, 480.0);
+        let position = viewkit::geometry::Point::new(320.0, 240.0);
+        let theme = Theme::current();
+        let mut text = TextMeasurer::new();
+        let mut event = EventContext::new(&theme, &theme.typography, &mut text);
+        let clicks = Rc::new(Cell::new(0));
+        let clicked = clicks.clone();
+        let panel = OpenPanel::new(
+            OpenPanelOptions {
+                initial_directory: Some(root.clone()),
+                root_directory: Some(root.clone()),
+                ..OpenPanelOptions::default()
+            },
+            |_| Ok(()),
+        );
+        let body = viewkit::prelude::Overlay::new()
+            .content(Button::new("Open…").on_click(move || clicked.set(clicked.get() + 1)))
+            .overlay(panel.clone());
+        let click = |context: &mut EventContext<'_>| {
+            body.handle_event(bounds, &ViewEvent::PointerPressed {
+                position, button: PointerButton::Primary,
+            }, context);
+            body.handle_event(bounds, &ViewEvent::PointerReleased {
+                position, button: PointerButton::Primary,
+            }, context);
+        };
+        click(&mut event);
+        assert_eq!(clicks.get(), 1, "the hidden file panel consumed the parent click");
+        panel.0.state.visible.set(true);
+        click(&mut event);
+        assert_eq!(clicks.get(), 1);
+        panel.0.state.cancel();
+        click(&mut event);
+        assert_eq!(clicks.get(), 2);
+
+        let save = SavePanel::new(
+            SavePanelOptions {
+                initial_directory: Some(root.clone()),
+                root_directory: Some(root.clone()),
+                ..SavePanelOptions::default()
+            },
+            |_| Ok(()),
+        );
+        let enter = ViewEvent::KeyPressed {
+            key: Key::Enter, modifiers: viewkit::platform::KeyModifiers::default(),
+        };
+        assert_eq!(save.handle_event(bounds, &enter, &mut event), EventResult::Ignored);
+        save.0.state.alert.present_error("Save failed", "Disk full");
+        assert_eq!(save.handle_event(bounds, &enter, &mut event), EventResult::Ignored);
+        assert!(save.is_visible());
+        save.0.state.alert.dismiss();
         fs::remove_dir_all(root).unwrap();
     }
 
