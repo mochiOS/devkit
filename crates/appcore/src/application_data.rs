@@ -3,6 +3,8 @@
 //! need no home-directory capability for these operations.
 use std::io;
 
+const UPDATE_LOCK: &str = ".data-update.lock";
+
 /// A writable directory issued for this app and OS account. It grants no
 /// authority over another app, another account, or an older account incarnation.
 pub struct ApplicationData {
@@ -13,7 +15,7 @@ pub struct ApplicationData {
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 255
-        && !matches!(name, "." | "..")
+        && !matches!(name, "." | ".." | UPDATE_LOCK)
         && !name
             .bytes()
             .any(|b| b == b'/' || b == b'\\' || b.is_ascii_control())
@@ -74,6 +76,37 @@ impl ApplicationData {
             Err(io::ErrorKind::Unsupported.into())
         }
     }
+    /// Replace a bounded file if its current bytes still match the snapshot.
+    /// `None` expects a missing file. Pass every writer of this entry through
+    /// this method. Contention returns `WouldBlock`; a stale snapshot returns
+    /// `Ok(false)` and leaves the file untouched.
+    pub fn replace_if_unchanged(
+        &self,
+        name: &str,
+        maximum: usize,
+        expected: Option<&[u8]>,
+        bytes: &[u8],
+    ) -> io::Result<bool> {
+        if !valid_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid application data name",
+            ));
+        }
+        if bytes.len() > maximum {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        #[cfg(target_os = "mochios")]
+        {
+            self.native
+                .replace_if_unchanged(name, maximum, expected, bytes)
+        }
+        #[cfg(not(target_os = "mochios"))]
+        {
+            let _ = expected;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
     /// Remove one entry from this application's directory.
     pub fn remove(&self, name: &str) -> io::Result<()> {
         if !valid_name(name) {
@@ -97,6 +130,7 @@ impl ApplicationData {
 mod native {
     use super::*;
     use mochi_user_platform as p;
+    use mochios_filesystem_protocol::whole_file_lock;
     use mochios_posix_client::{
         Client, ClientError, ObjectHandleAttachment, OpenAtBase, StatAtBase,
         SyscallEndpointTransport,
@@ -284,6 +318,48 @@ mod native {
             }
             result
         }
+        pub fn replace_if_unchanged(
+            &self,
+            name: &str,
+            maximum: usize,
+            expected: Option<&[u8]>,
+            bytes: &[u8],
+        ) -> io::Result<bool> {
+            let lock = self
+                .client
+                .open_at(
+                    OpenAtBase::Directory(self.root),
+                    wire::OPEN_WRITE
+                        | wire::OPEN_CREATE
+                        | wire::OPEN_NOFOLLOW
+                        | wire::OPEN_NONBLOCK
+                        | wire::OPEN_BENEATH,
+                    0o600,
+                    UPDATE_LOCK,
+                )
+                .map_err(remote)?;
+            let _lock = Owned(lock.handle);
+            if self.client.fstat(lock).map_err(remote)?.mode & 0o170000 != 0o100000 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Application data lock is not a regular file",
+                ));
+            }
+            // This lock belongs to the open file description. Closing it or
+            // terminating the process releases it, including after a crash.
+            p::handle::control(
+                lock.handle,
+                whole_file_lock::UPDATE,
+                &whole_file_lock::EXCLUSIVE.to_le_bytes(),
+                &mut [],
+            )
+            .map_err(native_error)?;
+            if self.read(name, maximum)?.as_deref() != expected {
+                return Ok(false);
+            }
+            self.write(name, bytes)?;
+            Ok(true)
+        }
         pub fn remove(&self, name: &str) -> io::Result<()> {
             self.client
                 .unlink_at(StatAtBase::Directory(self.root), 0, name)
@@ -301,6 +377,7 @@ mod tests {
             "",
             ".",
             "..",
+            super::UPDATE_LOCK,
             "/home/user/file",
             "../file",
             "a/b",
