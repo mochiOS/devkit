@@ -1,5 +1,5 @@
 use super::syntax::{Kind, Tokens, integer, reserved_c_name, valid_qualified};
-use crate::{Error, Result};
+use crate::{Error, Result, cbor::Array, linkage::Imports};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const POLICY: &str = "::ea::PolicyResult";
@@ -372,6 +372,66 @@ impl Schema {
         Ok(())
     }
 
+    pub fn link_imports(&mut self, module: &str, imports: &Imports<'_>) -> Result<()> {
+        imports.require_distinct_subject(module)?;
+        for name in self.operations.keys().chain(self.policies.keys()) {
+            if imports.module_of(name, module) != Some(module) {
+                return Err(Error::Source(format!(
+                    "operation {name} belongs to an imported namespace"
+                )));
+            }
+        }
+        let mut names: BTreeSet<_> = self.types.keys().cloned().collect();
+        names.extend(imports.names(module).map(str::to_owned));
+        let mut pending = BTreeSet::new();
+        for (name, kind) in &self.types {
+            if name.starts_with("::ea::") {
+                continue;
+            }
+            if imports.module_of(name, module) != Some(module) {
+                return Err(Error::Source(format!(
+                    "type {name} belongs to an imported namespace"
+                )));
+            }
+            if let Type::Record { fields, .. } = kind {
+                for (_, field_type) in fields {
+                    pending.insert(resolve(&names, name, field_type)?);
+                }
+            }
+        }
+        for (name, operation) in &self.operations {
+            pending.insert(resolve(&names, name, &operation.request)?);
+            if let Some(query) = &operation.query {
+                pending.insert(resolve(&names, name, &query.value)?);
+            }
+            pending.extend(operation.reads.iter().chain(&operation.writes).cloned());
+        }
+        for (name, policy) in &self.policies {
+            if policy.role == Role::ResourceConstraint
+                && policy
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| imports.module_of(target, module) != Some(module))
+            {
+                return Err(Error::Source(format!(
+                    "resource constraint {name} must target a local type"
+                )));
+            }
+            pending.extend(policy.reads.iter().cloned());
+        }
+        while let Some(name) = pending.pop_first() {
+            if self.types.contains_key(&name) {
+                continue;
+            }
+            let kind = imported_type(&name, imports.descriptor(&name, module)?)?;
+            if let Type::Record { fields, .. } = &kind {
+                pending.extend(fields.iter().map(|(_, member)| member.clone()));
+            }
+            self.types.insert(name, kind);
+        }
+        Ok(())
+    }
+
     pub fn resolve(&mut self) -> Result<()> {
         let names: BTreeSet<_> = self.types.keys().cloned().collect();
         let mut c_names = BTreeSet::new();
@@ -608,6 +668,68 @@ impl Schema {
             )?;
         }
         Ok(entries)
+    }
+}
+
+fn imported_type(name: &str, descriptor: Array<'_>) -> Result<Type> {
+    let tag = descriptor
+        .values()
+        .next()
+        .ok_or(Error::Format("empty type descriptor"))??
+        .uint()?;
+    match tag {
+        0 => {
+            let [_, bits, signed] = descriptor.fields()?;
+            Ok(Type::Integer {
+                bits: bits.uint()? as u8,
+                signed: signed.boolean()?,
+            })
+        }
+        1 => Ok(Type::Bool),
+        2 => {
+            let [_, entries] = descriptor.fields()?;
+            let entries = entries
+                .array()?
+                .values()
+                .map(|value| {
+                    let [variant, discriminant] = value?.array()?.fields()?;
+                    Ok((variant.text()?.to_owned(), discriminant.uint()? as u32))
+                })
+                .collect::<Result<_>>()?;
+            Ok(Type::Enum(entries))
+        }
+        3 | 6 => {
+            let (fields, lifecycle) = if tag == 3 {
+                let [_, fields] = descriptor.fields()?;
+                (fields, None)
+            } else {
+                let [_, fields, lifecycle, references] = descriptor.fields()?;
+                if references.array()?.len() != 0 {
+                    return Err(Error::Source(format!(
+                        "imported reference fields are unsupported in {name}"
+                    )));
+                }
+                (fields, Some(lifecycle.uint()? as u8))
+            };
+            let fields = fields
+                .array()?
+                .values()
+                .map(|field| {
+                    let [name, kind] = field?.array()?.fields()?;
+                    let name = name.text()?;
+                    if reserved_c_name(name) {
+                        return Err(Error::Source(format!(
+                            "imported field name {name} is reserved in C"
+                        )));
+                    }
+                    Ok((name.to_owned(), kind.text()?.to_owned()))
+                })
+                .collect::<Result<_>>()?;
+            Ok(Type::Record { fields, lifecycle })
+        }
+        _ => Err(Error::Source(format!(
+            "unsupported imported EAM type {name} (descriptor {tag})"
+        ))),
     }
 }
 

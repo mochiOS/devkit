@@ -1,0 +1,265 @@
+use eac::{Source, compile_with_imports, sign, verify, verify_with_imports};
+use ed25519_dalek::SigningKey;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+const CONTRACT_IDL: &str = include_str!("fixtures/imports/contract.idl");
+const CONTRACT_C: &str = include_str!("fixtures/imports/contract.c");
+const CONSUMER_IDL: &str = include_str!("fixtures/imports/consumer.idl");
+const CONSUMER_C: &str = include_str!("fixtures/imports/consumer.c");
+
+fn build(
+    module: &str,
+    version: &str,
+    idl: &str,
+    c: &str,
+    imports: &[&[u8]],
+) -> eac::Result<Vec<u8>> {
+    compile_with_imports(
+        module,
+        version,
+        &[Source {
+            name: "module.idl",
+            text: idl,
+        }],
+        &[Source {
+            name: "policy.c",
+            text: c,
+        }],
+        imports,
+    )
+}
+
+fn provider(version: &str, source: &str, key: &SigningKey) -> Vec<u8> {
+    let unsigned = build("::contract", version, CONTRACT_IDL, source, &[]).unwrap();
+    sign(&unsigned, key).unwrap()
+}
+
+fn consumer(imports: &[&[u8]]) -> eac::Result<Vec<u8>> {
+    build("::consumer", "1.0.0", CONSUMER_IDL, CONSUMER_C, imports)
+}
+
+fn run(directory: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_eac"))
+        .current_dir(directory)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn success(output: Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn compiles_signs_and_verifies_pinned_imports_through_the_cli() {
+    let files = tempfile::tempdir().unwrap();
+    let dir = files.path();
+    let provider_key = SigningKey::from_bytes(&[32; 32]);
+    let consumer_key = SigningKey::from_bytes(&[45; 32]);
+    let dependency = provider("2.7.4", CONTRACT_C, &provider_key);
+    fs::write(dir.join("contract.eam"), &dependency).unwrap();
+    fs::write(
+        dir.join("contract.pub"),
+        provider_key.verifying_key().as_bytes(),
+    )
+    .unwrap();
+    fs::write(dir.join("consumer.seed"), consumer_key.to_bytes()).unwrap();
+    fs::write(
+        dir.join("consumer.pub"),
+        consumer_key.verifying_key().as_bytes(),
+    )
+    .unwrap();
+    fs::write(dir.join("consumer.idl"), CONSUMER_IDL).unwrap();
+    fs::write(dir.join("consumer.c"), CONSUMER_C).unwrap();
+    success(run(
+        dir,
+        &[
+            "verify",
+            "--input",
+            "contract.eam",
+            "--public-key",
+            "contract.pub",
+        ],
+    ));
+    let sources = [
+        "--module",
+        "::consumer",
+        "--version",
+        "1.0.0",
+        "--idl",
+        "consumer.idl",
+        "--source",
+        "consumer.c",
+        "--import",
+        "contract.eam",
+    ];
+    success(run(dir, &[&["check"], &sources[..]].concat()));
+    success(run(
+        dir,
+        &[&["compile"], &sources[..], &["--output", "unsigned.eam"]].concat(),
+    ));
+    success(run(
+        dir,
+        &[
+            "sign",
+            "--input",
+            "unsigned.eam",
+            "--key",
+            "consumer.seed",
+            "--output",
+            "consumer.eam",
+        ],
+    ));
+    success(run(
+        dir,
+        &[
+            "verify",
+            "--input",
+            "consumer.eam",
+            "--public-key",
+            "consumer.pub",
+            "--import",
+            "contract.eam",
+        ],
+    ));
+
+    let compiled = fs::read(dir.join("unsigned.eam")).unwrap();
+    assert_eq!(compiled, consumer(&[&dependency]).unwrap());
+    assert!(
+        compiled
+            .windows(b"::contract::Limit".len())
+            .any(|window| window == b"::contract::Limit")
+    );
+    assert!(
+        !compiled
+            .windows(b"::contract::Unrelated".len())
+            .any(|window| window == b"::contract::Unrelated")
+    );
+
+    let wrong = provider("2.7.5", CONTRACT_C, &provider_key);
+    fs::write(dir.join("wrong.eam"), wrong).unwrap();
+    let result = run(
+        dir,
+        &[
+            "verify",
+            "--input",
+            "consumer.eam",
+            "--public-key",
+            "consumer.pub",
+            "--import",
+            "wrong.eam",
+        ],
+    );
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("different version or payload hash"));
+}
+
+#[test]
+fn rejects_a_different_payload_at_the_same_name_and_version() {
+    let key = SigningKey::from_bytes(&[2; 32]);
+    let original = provider("2.0.0", CONTRACT_C, &key);
+    let changed = provider(
+        "2.0.0",
+        &CONTRACT_C.replace("EA_POLICY_PASS", "EA_POLICY_REJECT"),
+        &key,
+    );
+    let output = sign(&consumer(&[&original]).unwrap(), &key).unwrap();
+    assert!(
+        verify_with_imports(&output, key.verifying_key().as_bytes(), &[&changed])
+            .unwrap_err()
+            .to_string()
+            .contains("payload hash")
+    );
+    assert!(
+        verify_with_imports(&output, key.verifying_key().as_bytes(), &[])
+            .unwrap_err()
+            .to_string()
+            .contains("missing EAM import")
+    );
+    assert!(
+        consumer(&[])
+            .unwrap_err()
+            .to_string()
+            .contains("unresolved IDL type")
+    );
+    assert!(
+        consumer(&[&original, &original])
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate EAM import")
+    );
+    let mut corrupt = original.clone();
+    corrupt[128] ^= 1;
+    assert_eq!(consumer(&[&corrupt]), Err(eac::Error::Hash));
+
+    let other_key = SigningKey::from_bytes(&[3; 32]);
+    let resigned = provider("2.0.0", CONTRACT_C, &other_key);
+    assert_ne!(resigned, original);
+    assert_eq!(
+        consumer(&[&resigned]).unwrap(),
+        consumer(&[&original]).unwrap()
+    );
+    verify_with_imports(&output, key.verifying_key().as_bytes(), &[&resigned]).unwrap();
+}
+
+#[test]
+fn links_transitive_dependencies_deterministically() {
+    let key = SigningKey::from_bytes(&[4; 32]);
+    let contract = provider("1.0.0", CONTRACT_C, &key);
+    let relay_idl = r#"
+        module relay {
+            struct Request { ::contract::Request source; };
+            interface Rules {
+                @ea::invariant ea::PolicyResult loaded();
+            };
+        };
+    "#;
+    let relay_c = "ea_policy_result_t ea_relay_Rules_loaded_invariant(const ea_state_t *state) { return EA_POLICY_PASS; }";
+    let relay = build("::relay", "1.0.0", relay_idl, relay_c, &[&contract]).unwrap();
+    let first = consumer(&[&relay, &contract]).unwrap();
+    assert_eq!(first, consumer(&[&contract, &relay]).unwrap());
+    let signed = sign(&first, &key).unwrap();
+    verify_with_imports(
+        &signed,
+        key.verifying_key().as_bytes(),
+        &[&relay, &contract],
+    )
+    .unwrap();
+    assert!(
+        verify_with_imports(&signed, key.verifying_key().as_bytes(), &[&relay])
+            .unwrap_err()
+            .to_string()
+            .contains("missing EAM import ::contract")
+    );
+}
+
+#[test]
+fn rejects_modified_imported_descriptors_even_when_the_signature_matches() {
+    let key = SigningKey::from_bytes(&[5; 32]);
+    let dependency = provider("1.0.0", CONTRACT_C, &key);
+    let mut unsigned = consumer(&[&dependency]).unwrap();
+    let expected = b"accepted\x6a::ea::Bool";
+    let offset = unsigned
+        .windows(expected.len())
+        .position(|window| window == expected)
+        .unwrap();
+    let field = offset + b"accepted\x6a".len();
+    unsigned[field..field + b"::ea::View".len()].copy_from_slice(b"::ea::View");
+    let hash = Sha256::digest(&unsigned[128..unsigned.len() - 64]);
+    unsigned[24..56].copy_from_slice(&hash);
+    let signed = sign(&unsigned, &key).unwrap();
+    verify(&signed, key.verifying_key().as_bytes()).unwrap();
+    assert!(
+        verify_with_imports(&signed, key.verifying_key().as_bytes(), &[&dependency])
+            .unwrap_err()
+            .to_string()
+            .contains("imported descriptor ::contract::Decision differs")
+    );
+}

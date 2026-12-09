@@ -2,7 +2,7 @@ mod idl;
 mod policy;
 mod syntax;
 
-use crate::{Error, Result, cbor::Encoder, encode_unsigned};
+use crate::{Envelope, Error, Result, cbor::Encoder, encode_unsigned, linkage::Imports};
 use idl::{Role, Schema, Type, role_name};
 use policy::{Function, Instruction, Literal};
 use std::collections::BTreeMap;
@@ -18,6 +18,16 @@ pub fn compile(
     version: &str,
     idl: &[Source<'_>],
     sources: &[Source<'_>],
+) -> Result<Vec<u8>> {
+    compile_with_imports(module, version, idl, sources, &[])
+}
+
+pub fn compile_with_imports(
+    module: &str,
+    version: &str,
+    idl: &[Source<'_>],
+    sources: &[Source<'_>],
+    artifacts: &[&[u8]],
 ) -> Result<Vec<u8>> {
     if !valid_qualified(module) || module == "::ea" || module.starts_with("::ea::") {
         return Err(Error::Source(
@@ -60,6 +70,10 @@ pub fn compile(
             module,
         )?;
     }
+    let imports = Imports::read(artifacts)?;
+    if !artifacts.is_empty() {
+        schema.link_imports(module, &imports)?;
+    }
     schema.resolve()?;
     let entries = schema.entries()?;
     if entries.len() > 4096 {
@@ -79,7 +93,17 @@ pub fn compile(
             return Err(Error::Source(format!("missing C policy function {name}")));
         }
     }
-    encode_module(module, [*major, *minor, *patch], &schema, &functions)
+    let artifact = encode_module(
+        module,
+        [*major, *minor, *patch],
+        &schema,
+        &functions,
+        &imports,
+    )?;
+    if !artifacts.is_empty() {
+        imports.check_subject(&Envelope::parse(&artifact)?)?;
+    }
+    Ok(artifact)
 }
 
 fn encode_module(
@@ -87,6 +111,7 @@ fn encode_module(
     version: [u16; 3],
     schema: &Schema,
     functions: &BTreeMap<String, Function>,
+    imports: &Imports<'_>,
 ) -> Result<Vec<u8>> {
     let types: BTreeMap<_, _> = schema
         .types
@@ -106,7 +131,17 @@ fn encode_module(
     for value in version {
         out.uint(value);
     }
-    out.array(0);
+    let pins = imports.pins();
+    out.array(pins.len());
+    for (name, pin) in pins {
+        out.array(3);
+        out.text(name);
+        out.array(3);
+        for value in pin.version {
+            out.uint(value);
+        }
+        out.bytes(&pin.hash);
+    }
     out.array(schema.types.len());
     for (name, kind) in &schema.types {
         out.array(2);

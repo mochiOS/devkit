@@ -1,0 +1,24 @@
+module contract {
+    struct Limit {
+        uint64 maximum;
+    };
+
+    struct Request {
+        Limit limit;
+        uint64 actual;
+    };
+
+    struct Decision {
+        boolean accepted;
+        uint64 observed;
+    };
+
+    struct Unrelated {
+        uint64 id;
+    };
+
+    interface Rules {
+        @ea::invariant
+        ea::PolicyResult loaded();
+    };
+};

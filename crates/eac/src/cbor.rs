@@ -10,11 +10,11 @@ pub(crate) enum Value<'a> {
     Bytes(&'a [u8]),
     Text(&'a str),
     Array(Array<'a>),
-    Bool,
+    Bool(bool),
     Null,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Array<'a> {
     bytes: &'a [u8],
     len: usize,
@@ -66,8 +66,18 @@ impl<'a> Value<'a> {
         }
     }
 
-    pub(crate) fn has_bytes(self, size: usize) -> bool {
-        matches!(self, Self::Bytes(value) if value.len() == size)
+    pub(crate) fn bytes(self) -> Result<&'a [u8]> {
+        match self {
+            Self::Bytes(value) => Ok(value),
+            _ => Err(Error::Format("expected a byte string")),
+        }
+    }
+
+    pub(crate) fn boolean(self) -> Result<bool> {
+        match self {
+            Self::Bool(value) => Ok(value),
+            _ => Err(Error::Format("expected a boolean")),
+        }
     }
 }
 
@@ -119,7 +129,7 @@ impl<'a> Reader<'a> {
         let info = initial & 31;
         if major == 7 {
             return match info {
-                20 | 21 => Ok(Value::Bool),
+                20 | 21 => Ok(Value::Bool(info == 21)),
                 22 => Ok(Value::Null),
                 _ => Err(Error::Format("unsupported CBOR simple value")),
             };
@@ -243,6 +253,11 @@ impl Encoder {
 
     pub(crate) fn nil(&mut self) {
         self.0.push(0xf6);
+    }
+
+    pub(crate) fn bytes(&mut self, value: &[u8]) {
+        self.item(2, value.len() as u64);
+        self.0.extend(value);
     }
 
     pub(crate) fn text(&mut self, value: &str) {

@@ -1,4 +1,4 @@
-use eac::{Error, MAX_EAM_SIZE, Source};
+use eac::{Error, MAX_EAM_SIZE, MAX_IMPORT_BYTES, MAX_IMPORTS, Source};
 use ed25519_dalek::SigningKey;
 use mochios_file_publication::PrivateDirectory;
 use std::ffi::OsString;
@@ -35,12 +35,14 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
         Err(CliError::Usage) => {
-            eprintln!("usage: eac check --module NAME --version X.Y.Z --idl FILE --source FILE");
             eprintln!(
-                "       eac compile --module NAME --version X.Y.Z --idl FILE --source FILE --output FILE"
+                "usage: eac check --module NAME --version X.Y.Z --idl FILE --source FILE [--import EAM]"
+            );
+            eprintln!(
+                "       eac compile --module NAME --version X.Y.Z --idl FILE --source FILE [--import EAM] --output FILE"
             );
             eprintln!("       eac sign --input FILE --key SEED --output FILE");
-            eprintln!("       eac verify --input FILE --public-key KEY");
+            eprintln!("       eac verify --input FILE --public-key KEY [--import EAM]");
             ExitCode::from(2)
         }
         Err(CliError::Io(error)) => {
@@ -73,17 +75,33 @@ fn run(args: &[OsString]) -> Result<(), CliError> {
             let artifact = eac::sign(&input, &key)?;
             write_new(Path::new(output), &artifact)?;
         }
-        [command, input_flag, input, key_flag, key]
+        [command, input_flag, input, key_flag, key, options @ ..]
             if command == "verify" && input_flag == "--input" && key_flag == "--public-key" =>
         {
+            let mut paths = Vec::new();
+            let mut pairs = options.chunks_exact(2);
+            if !pairs.remainder().is_empty() {
+                return Err(CliError::Usage);
+            }
+            for pair in &mut pairs {
+                let [flag, path] = pair else { unreachable!() };
+                if flag != "--import" {
+                    return Err(CliError::Usage);
+                }
+                paths.push(PathBuf::from(path));
+            }
             let input = read(Path::new(input), MAX_EAM_SIZE)?;
             let key = read(Path::new(key), 32)?;
-            eac::verify(
-                &input,
-                key.as_slice()
-                    .try_into()
-                    .map_err(|_| Error::Format("public key must be 32 bytes"))?,
-            )?;
+            let key = key
+                .as_slice()
+                .try_into()
+                .map_err(|_| Error::Format("public key must be 32 bytes"))?;
+            if paths.is_empty() {
+                eac::verify(&input, key)?;
+            } else {
+                let imports = read_imports(&paths)?;
+                eac::verify_with_imports(&input, key, &import_refs(&imports))?;
+            }
         }
         _ => return Err(CliError::Usage),
     }
@@ -95,6 +113,7 @@ struct CompileOptions {
     version: String,
     idl: Vec<PathBuf>,
     sources: Vec<PathBuf>,
+    imports: Vec<PathBuf>,
     output: Option<PathBuf>,
 }
 
@@ -104,7 +123,7 @@ fn compile_options(args: &[OsString], produce_output: bool) -> Result<CompileOpt
         return Err(CliError::Usage);
     }
     let (mut module, mut version, mut output) = (None, None, None);
-    let (mut idl, mut sources) = (Vec::new(), Vec::new());
+    let (mut idl, mut sources, mut imports) = (Vec::new(), Vec::new(), Vec::new());
     for pair in &mut options {
         let [flag, value] = pair else { unreachable!() };
         match flag.to_str() {
@@ -115,10 +134,10 @@ fn compile_options(args: &[OsString], produce_output: bool) -> Result<CompileOpt
             Some("--output") if produce_output && output.is_none() => {
                 output = Some(PathBuf::from(value))
             }
-            Some("--import" | "-I") => {
+            Some("--import") => imports.push(PathBuf::from(value)),
+            Some("-I") => {
                 return Err(Error::Source(
-                    "imports and include search directories are unsupported by this compiler"
-                        .into(),
+                    "include search directories are unsupported by this compiler".into(),
                 )
                 .into());
             }
@@ -136,6 +155,7 @@ fn compile_options(args: &[OsString], produce_output: bool) -> Result<CompileOpt
         version: version.ok_or(CliError::Usage)?,
         idl,
         sources,
+        imports,
         output,
     })
 }
@@ -145,16 +165,37 @@ fn compile(args: &[OsString], produce_output: bool) -> Result<(), CliError> {
     let mut remaining = 4 * 1024 * 1024;
     let idl = read_sources(&options.idl, &mut remaining)?;
     let sources = read_sources(&options.sources, &mut remaining)?;
-    let artifact = eac::compile(
+    let imports = read_imports(&options.imports)?;
+    let artifact = eac::compile_with_imports(
         &options.module,
         &options.version,
         &source_refs(&idl),
         &source_refs(&sources),
+        &import_refs(&imports),
     )?;
     if let Some(output) = options.output {
         write_new(&output, &artifact)?;
     }
     Ok(())
+}
+
+fn read_imports(paths: &[PathBuf]) -> Result<Vec<Vec<u8>>, CliError> {
+    if paths.len() > MAX_IMPORTS {
+        return Err(Error::Limit.into());
+    }
+    let mut remaining = MAX_IMPORT_BYTES;
+    paths
+        .iter()
+        .map(|path| {
+            let bytes = read(path, remaining.min(MAX_EAM_SIZE))?;
+            remaining -= bytes.len();
+            Ok(bytes)
+        })
+        .collect()
+}
+
+fn import_refs(imports: &[Vec<u8>]) -> Vec<&[u8]> {
+    imports.iter().map(Vec::as_slice).collect()
 }
 
 fn read_sources(

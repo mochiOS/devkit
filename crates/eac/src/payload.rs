@@ -32,7 +32,7 @@ pub(crate) fn validate(payload: &[u8]) -> Result<()> {
     ordered(imports.array()?, |record| {
         let [name, version, hash] = record.array()?.fields()?;
         check_version(version)?;
-        if !hash.has_bytes(32) {
+        if hash.bytes()?.len() != 32 {
             return Err(Error::Format("import hash must be 32 bytes"));
         }
         qualified(name)
@@ -343,10 +343,7 @@ fn bounded(value: Value<'_>, maximum: u64) -> Result<u64> {
 }
 
 fn boolean(value: Value<'_>) -> Result<()> {
-    if !matches!(value, Value::Bool) {
-        return Err(Error::Format("expected a boolean"));
-    }
-    Ok(())
+    value.boolean().map(|_| ())
 }
 
 fn ascii(value: Value<'_>) -> Result<&str> {

@@ -1,7 +1,10 @@
 mod cbor;
 mod compile;
-pub use compile::{Source, compile};
+pub use compile::{Source, compile, compile_with_imports};
+mod linkage;
 mod payload;
+
+pub use linkage::{MAX_IMPORT_BYTES, MAX_IMPORTS};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -119,6 +122,16 @@ pub fn sign(data: &[u8], key: &SigningKey) -> Result<Vec<u8>> {
 
 pub fn verify(data: &[u8], public_key: &[u8; 32]) -> Result<()> {
     let envelope = Envelope::parse(data)?;
+    verify_envelope(data, public_key, &envelope)
+}
+
+pub fn verify_with_imports(data: &[u8], public_key: &[u8; 32], imports: &[&[u8]]) -> Result<()> {
+    let envelope = Envelope::parse(data)?;
+    verify_envelope(data, public_key, &envelope)?;
+    linkage::Imports::read(imports)?.check_subject(&envelope)
+}
+
+fn verify_envelope(data: &[u8], public_key: &[u8; 32], envelope: &Envelope<'_>) -> Result<()> {
     if envelope.header[KEY_ID] != digest(public_key) {
         return Err(Error::Signature);
     }
