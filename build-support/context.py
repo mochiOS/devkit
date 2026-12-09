@@ -22,7 +22,11 @@ for line in (kit / 'toolchain.mk').read_text().splitlines():
         key, op, value = match.groups()
         values[key] = (values.get(key, '') + ' ' if op == '+=' else '') + value
 values['SIGNING_CARGO_PATCHES'] = '--config ' + shlex.quote('patch.\"https://github.com/mochiOS/syscalls\".mochios-certificate.path=' + json.dumps(str(root / 'user/crates/certificate')))
-values.update(MSIGN='$(HOST_TOOLS_DIR)/release/msign', MPACK='$(HOST_TOOLS_DIR)/release/mpack')
+values.update(
+    MSIGN='$(HOST_TOOLS_DIR)/release/msign',
+    MPACK='$(HOST_TOOLS_DIR)/release/mpack',
+    EAC='$(HOST_TOOLS_DIR)/release/eac',
+)
 # The producer kit owns compiler definitions, not the product's root Makefile.
 output = Path(os.environ['MDP_VARIABLES'])
 output.parent.mkdir(parents=True, exist_ok=True)
