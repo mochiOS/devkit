@@ -1,10 +1,10 @@
-use eac::{Error, MAX_EAM_SIZE};
+use eac::{Error, MAX_EAM_SIZE, Source};
 use ed25519_dalek::SigningKey;
 use mochios_file_publication::PrivateDirectory;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use zeroize::Zeroizing;
 
@@ -35,7 +35,11 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
         Err(CliError::Usage) => {
-            eprintln!("usage: eac sign --input FILE --key SEED --output FILE");
+            eprintln!("usage: eac check --module NAME --version X.Y.Z --idl FILE --source FILE");
+            eprintln!(
+                "       eac compile --module NAME --version X.Y.Z --idl FILE --source FILE --output FILE"
+            );
+            eprintln!("       eac sign --input FILE --key SEED --output FILE");
             eprintln!("       eac verify --input FILE --public-key KEY");
             ExitCode::from(2)
         }
@@ -48,6 +52,9 @@ fn main() -> ExitCode {
 
 fn run(args: &[OsString]) -> Result<(), CliError> {
     match args {
+        [command, options @ ..] if command == "compile" || command == "check" => {
+            compile(options, command == "compile")?;
+        }
         [
             command,
             input_flag,
@@ -81,6 +88,96 @@ fn run(args: &[OsString]) -> Result<(), CliError> {
         _ => return Err(CliError::Usage),
     }
     Ok(())
+}
+
+struct CompileOptions {
+    module: String,
+    version: String,
+    idl: Vec<PathBuf>,
+    sources: Vec<PathBuf>,
+    output: Option<PathBuf>,
+}
+
+fn compile_options(args: &[OsString], produce_output: bool) -> Result<CompileOptions, CliError> {
+    let mut options = args.chunks_exact(2);
+    if !options.remainder().is_empty() {
+        return Err(CliError::Usage);
+    }
+    let (mut module, mut version, mut output) = (None, None, None);
+    let (mut idl, mut sources) = (Vec::new(), Vec::new());
+    for pair in &mut options {
+        let [flag, value] = pair else { unreachable!() };
+        match flag.to_str() {
+            Some("--module") if module.is_none() => module = value.to_str().map(str::to_owned),
+            Some("--version") if version.is_none() => version = value.to_str().map(str::to_owned),
+            Some("--idl") => idl.push(PathBuf::from(value)),
+            Some("--source") => sources.push(PathBuf::from(value)),
+            Some("--output") if produce_output && output.is_none() => {
+                output = Some(PathBuf::from(value))
+            }
+            Some("--import" | "-I") => {
+                return Err(Error::Source(
+                    "imports and include search directories are unsupported by this compiler"
+                        .into(),
+                )
+                .into());
+            }
+            _ => return Err(CliError::Usage),
+        }
+    }
+    if idl.is_empty() || sources.is_empty() || produce_output != output.is_some() {
+        return Err(CliError::Usage);
+    }
+    if idl.len() + sources.len() > 64 {
+        return Err(Error::Limit.into());
+    }
+    Ok(CompileOptions {
+        module: module.ok_or(CliError::Usage)?,
+        version: version.ok_or(CliError::Usage)?,
+        idl,
+        sources,
+        output,
+    })
+}
+
+fn compile(args: &[OsString], produce_output: bool) -> Result<(), CliError> {
+    let options = compile_options(args, produce_output)?;
+    let mut remaining = 4 * 1024 * 1024;
+    let idl = read_sources(&options.idl, &mut remaining)?;
+    let sources = read_sources(&options.sources, &mut remaining)?;
+    let artifact = eac::compile(
+        &options.module,
+        &options.version,
+        &source_refs(&idl),
+        &source_refs(&sources),
+    )?;
+    if let Some(output) = options.output {
+        write_new(&output, &artifact)?;
+    }
+    Ok(())
+}
+
+fn read_sources(
+    paths: &[PathBuf],
+    remaining: &mut usize,
+) -> Result<Vec<(String, String)>, CliError> {
+    paths
+        .iter()
+        .map(|path| {
+            let input = read(path, (*remaining).min(1024 * 1024))?;
+            *remaining -= input.len();
+            let text = String::from_utf8(input)
+                .map_err(|_| Error::Source(format!("{}: input must be UTF-8", path.display())))?;
+            Ok((path.display().to_string(), text))
+        })
+        .collect()
+}
+
+fn source_refs(files: &[(String, String)]) -> Vec<Source<'_>> {
+    files
+        .iter()
+        .map(|(name, text)| Source { name, text })
+        .collect()
 }
 
 fn read(path: &Path, maximum: usize) -> Result<Vec<u8>, CliError> {

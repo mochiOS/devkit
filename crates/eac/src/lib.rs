@@ -1,4 +1,6 @@
 mod cbor;
+mod compile;
+pub use compile::{Source, compile};
 mod payload;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -14,6 +16,7 @@ pub const MAX_EAM_SIZE: usize = 16 * 1024 * 1024;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Error {
     Format(&'static str),
+    Source(String),
     Version,
     Limit,
     Hash,
@@ -26,6 +29,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Format(detail) => write!(f, "FORMAT: {detail}"),
+            Self::Source(detail) => f.write_str(detail),
             Self::Version => f.write_str("VERSION: unsupported EAM version"),
             Self::Limit => f.write_str("LIMIT: EAM exceeds a format limit"),
             Self::Hash => f.write_str("HASH: payload digest mismatch"),

@@ -204,3 +204,53 @@ mod tests {
         assert!(matches!(decode(&nested), Err(Error::Limit)));
     }
 }
+
+#[derive(Default)]
+pub(crate) struct Encoder(Vec<u8>);
+
+impl Encoder {
+    pub(crate) fn finish(self) -> Vec<u8> {
+        self.0
+    }
+
+    fn item(&mut self, major: u8, number: u64) {
+        let prefix = major << 5;
+        match number {
+            0..=23 => self.0.push(prefix | number as u8),
+            24..=0xff => self.0.extend([prefix | 24, number as u8]),
+            0x100..=0xffff => {
+                self.0.push(prefix | 25);
+                self.0.extend((number as u16).to_be_bytes());
+            }
+            0x1_0000..=0xffff_ffff => {
+                self.0.push(prefix | 26);
+                self.0.extend((number as u32).to_be_bytes());
+            }
+            _ => {
+                self.0.push(prefix | 27);
+                self.0.extend(number.to_be_bytes());
+            }
+        }
+    }
+
+    pub(crate) fn uint(&mut self, number: impl TryInto<u64>) {
+        self.item(0, number.try_into().ok().expect("nonnegative EAM field"));
+    }
+
+    pub(crate) fn boolean(&mut self, value: bool) {
+        self.0.push(if value { 0xf5 } else { 0xf4 });
+    }
+
+    pub(crate) fn nil(&mut self) {
+        self.0.push(0xf6);
+    }
+
+    pub(crate) fn text(&mut self, value: &str) {
+        self.item(3, value.len() as u64);
+        self.0.extend(value.as_bytes());
+    }
+
+    pub(crate) fn array(&mut self, length: usize) {
+        self.item(4, length as u64);
+    }
+}

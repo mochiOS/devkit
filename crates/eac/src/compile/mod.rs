@@ -1,0 +1,277 @@
+mod idl;
+mod policy;
+mod syntax;
+
+use crate::{Error, Result, cbor::Encoder, encode_unsigned};
+use idl::{POLICY, Role, Schema, Type, role_name};
+use policy::{Function, Instruction, Literal};
+use std::collections::BTreeMap;
+use syntax::{Tokens, valid_qualified};
+
+pub struct Source<'a> {
+    pub name: &'a str,
+    pub text: &'a str,
+}
+
+pub fn compile(
+    module: &str,
+    version: &str,
+    idl: &[Source<'_>],
+    sources: &[Source<'_>],
+) -> Result<Vec<u8>> {
+    if !valid_qualified(module) || module == "::ea" || module.starts_with("::ea::") {
+        return Err(Error::Source(
+            "module must be fully qualified and outside ::ea".into(),
+        ));
+    }
+    let version = version
+        .split('.')
+        .map(|part| {
+            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(Error::Source(
+                    "module version must have three unsigned u16 components".into(),
+                ));
+            }
+            part.parse::<u16>()
+                .map_err(|_| Error::Source("module version component exceeds u16".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let [major, minor, patch] = version.as_slice() else {
+        return Err(Error::Source(
+            "module version must have three unsigned u16 components".into(),
+        ));
+    };
+
+    let size = idl
+        .iter()
+        .chain(sources)
+        .try_fold(0usize, |size, source| size.checked_add(source.text.len()));
+    if size.is_none_or(|size| size > 4 * 1024 * 1024) || idl.len() + sources.len() > 64 {
+        return Err(Error::Limit);
+    }
+    let mut schema = Schema::new();
+    for source in idl {
+        schema.parse(
+            Tokens::new(
+                source.name,
+                source.text,
+                &["\"effect.idl\"", "<effect.idl>"],
+            )?,
+            module,
+        )?;
+    }
+    schema.resolve()?;
+    let entries = schema.entries()?;
+    if entries.len() > 4096 {
+        return Err(Error::Limit);
+    }
+    let mut functions = BTreeMap::new();
+    for source in sources {
+        let tokens = Tokens::new(
+            source.name,
+            source.text,
+            &["<effect.h>", "\"effect.h\"", "<stdint.h>", "<stdbool.h>"],
+        )?;
+        policy::parse(tokens, &schema, &entries, &mut functions)?;
+    }
+    for name in entries.keys() {
+        if !functions.contains_key(name) {
+            return Err(Error::Source(format!("missing C policy function {name}")));
+        }
+    }
+    encode_module(module, [*major, *minor, *patch], &schema, &functions)
+}
+
+fn encode_module(
+    module: &str,
+    version: [u16; 3],
+    schema: &Schema,
+    functions: &BTreeMap<String, Function>,
+) -> Result<Vec<u8>> {
+    let types: BTreeMap<_, _> = schema
+        .types
+        .keys()
+        .enumerate()
+        .map(|(id, key)| (key.as_str(), id))
+        .collect();
+    let function_ids: BTreeMap<_, _> = functions
+        .keys()
+        .enumerate()
+        .map(|(id, key)| (key.as_str(), id))
+        .collect();
+    let mut out = Encoder::default();
+    out.array(9);
+    out.text(module);
+    out.array(3);
+    for value in version {
+        out.uint(value);
+    }
+    out.array(0);
+    out.array(schema.types.len());
+    for (name, kind) in &schema.types {
+        out.array(2);
+        out.text(name);
+        match kind {
+            Type::Integer { bits, signed } => {
+                out.array(3);
+                out.uint(0);
+                out.uint(*bits);
+                out.boolean(*signed);
+            }
+            Type::Bool => {
+                out.array(1);
+                out.uint(1);
+            }
+            Type::Enum(entries) => {
+                out.array(2);
+                out.uint(2);
+                out.array(entries.len());
+                for (name, value) in entries {
+                    out.array(2);
+                    out.text(name);
+                    out.uint(*value);
+                }
+            }
+            Type::Record { fields, lifecycle } => {
+                out.array(if lifecycle.is_some() { 4 } else { 2 });
+                out.uint(if lifecycle.is_some() { 6 } else { 3 });
+                out.array(fields.len());
+                for (name, kind) in fields {
+                    out.array(2);
+                    out.text(name);
+                    out.text(kind);
+                }
+                if let Some(value) = lifecycle {
+                    out.uint(*value);
+                    out.array(0);
+                }
+            }
+            Type::Handle(kind) => {
+                out.array(3);
+                out.uint(10);
+                out.uint(*kind);
+                out.nil();
+            }
+        }
+    }
+    out.array(functions.len());
+    for (name, function) in functions {
+        out.array(5);
+        out.text(name);
+        for slots in [&function.params, &function.locals] {
+            out.array(slots.len());
+            for kind in slots {
+                out.uint(types[kind.as_str()]);
+            }
+        }
+        out.uint(types[POLICY]);
+        out.array(function.code.len());
+        for item in &function.code {
+            match item {
+                Instruction::Simple(op) => {
+                    out.array(1);
+                    out.uint(*op);
+                }
+                Instruction::Index(op, index) => {
+                    out.array(2);
+                    out.uint(*op);
+                    out.uint(*index);
+                }
+                Instruction::Typed(op, kind) => {
+                    out.array(2);
+                    out.uint(*op);
+                    out.uint(types[kind.as_str()]);
+                }
+                Instruction::Field(kind, field) => {
+                    out.array(3);
+                    out.uint(0x09);
+                    out.uint(types[kind.as_str()]);
+                    out.uint(*field);
+                }
+                Instruction::Constant(kind, value) => {
+                    out.array(3);
+                    out.uint(0x01);
+                    out.uint(types[kind.as_str()]);
+                    match value {
+                        Literal::Unsigned(value) => out.uint(*value),
+                        Literal::Bool(value) => out.boolean(*value),
+                    }
+                }
+                Instruction::Host(id, kind) => {
+                    out.array(3);
+                    out.uint(0x34);
+                    out.uint(*id);
+                    if let Some(kind) = kind {
+                        out.array(1);
+                        out.uint(types[kind.as_str()]);
+                    } else {
+                        out.array(0);
+                    }
+                }
+            }
+        }
+    }
+    out.array(schema.operations.len());
+    for (name, operation) in &schema.operations {
+        out.array(12);
+        out.text(name);
+        out.uint(1); // Initial public contract version.
+        out.uint(0); // Effect.
+        out.uint(types[operation.request.as_str()]);
+        out.nil();
+        out.uint(operation.modes);
+        out.uint(function_ids[role_name(name, "authorize").as_str()]);
+        out.uint(function_ids[role_name(name, "transition").as_str()]);
+        for list in [&operation.reads, &operation.writes] {
+            out.array(list.len());
+            for name in list {
+                out.uint(types[name.as_str()]);
+            }
+        }
+        out.nil();
+        out.array(2);
+        out.uint(0);
+        out.uint(0);
+    }
+    let constraints = schema
+        .policies
+        .values()
+        .filter(|policy| policy.target.is_some())
+        .count();
+    out.array(constraints);
+    for (name, policy) in schema
+        .policies
+        .iter()
+        .filter(|(_, policy)| policy.target.is_some())
+    {
+        out.array(5);
+        out.text(name);
+        out.uint(if policy.role == Role::ResourceConstraint {
+            0
+        } else {
+            1
+        });
+        out.text(policy.target.as_deref().unwrap());
+        out.uint(function_ids[role_name(name, "constraint").as_str()]);
+        out.array(policy.reads.len());
+        for name in &policy.reads {
+            out.uint(types[name.as_str()]);
+        }
+    }
+    out.array(schema.policies.len() - constraints);
+    for (name, policy) in schema
+        .policies
+        .iter()
+        .filter(|(_, policy)| policy.role == Role::Invariant)
+    {
+        out.array(3);
+        out.text(name);
+        out.uint(function_ids[role_name(name, "invariant").as_str()]);
+        out.array(policy.reads.len());
+        for name in &policy.reads {
+            out.uint(types[name.as_str()]);
+        }
+    }
+    out.array(0);
+    encode_unsigned(&out.finish())
+}

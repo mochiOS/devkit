@@ -1,0 +1,722 @@
+use super::idl::{
+    self, BOOL, CONTEXT, Entry, I32, I64, MODE, POLICY, Role, STATUS, Schema, TRANSITION, Type,
+    U32, U64, VIEW,
+};
+use super::syntax::{Kind, Tokens, integer, reserved_c_name};
+use crate::{Error, Result};
+use std::collections::BTreeMap;
+
+const MAX_NESTING: usize = 48;
+
+pub(super) enum Literal {
+    Unsigned(u64),
+    Bool(bool),
+}
+
+pub(super) enum Instruction {
+    Simple(u8),
+    Index(u8, usize),
+    Typed(u8, String),
+    Field(String, usize),
+    Constant(String, Literal),
+    Host(u8, Option<String>),
+}
+
+pub(super) struct Function {
+    pub params: Vec<String>,
+    pub locals: Vec<String>,
+    pub code: Vec<Instruction>,
+}
+
+struct Binding {
+    slot: usize,
+    ty: String,
+    read_only: bool,
+    pointer: bool,
+}
+
+struct Expr {
+    ty: String,
+    node: Node,
+    depth: usize,
+    has_out: bool,
+}
+
+enum Node {
+    Constant(Literal),
+    Local(usize),
+    Field(Box<Expr>, usize),
+    Unary(u8, Box<Expr>),
+    Binary(u8, bool, Box<Expr>, Box<Expr>),
+    ShortCircuit(bool, Box<Expr>, Box<Expr>),
+    Host(u8, Box<Expr>),
+    Count(Box<Expr>, String, usize),
+}
+
+impl Expr {
+    fn new(ty: &str, node: Node) -> Result<Self> {
+        let (depth, has_out) = match &node {
+            Node::Constant(_) | Node::Local(_) => (1, false),
+            Node::Field(inner, _) | Node::Unary(_, inner) | Node::Host(_, inner) => {
+                (1 + inner.depth, inner.has_out)
+            }
+            Node::Count(view, _, _) => (1 + view.depth, true),
+            Node::Binary(_, _, left, right) | Node::ShortCircuit(_, left, right) => (
+                1 + left.depth.max(right.depth),
+                left.has_out || right.has_out,
+            ),
+        };
+        if depth > MAX_NESTING {
+            return Err(Error::Limit);
+        }
+        Ok(Self {
+            ty: ty.into(),
+            node,
+            depth,
+            has_out,
+        })
+    }
+
+    fn emit(self, code: &mut Vec<Instruction>) {
+        match self.node {
+            Node::Constant(value) => code.push(Instruction::Constant(self.ty, value)),
+            Node::Local(slot) => code.push(Instruction::Index(0x02, slot)),
+            Node::Field(base, field) => {
+                let kind = base.ty.clone();
+                base.emit(code);
+                code.push(Instruction::Field(kind, field));
+            }
+            Node::Unary(op, inner) => {
+                inner.emit(code);
+                if op == 0x23 {
+                    code.push(Instruction::Simple(op));
+                } else {
+                    code.push(Instruction::Typed(op, self.ty));
+                }
+            }
+            Node::Binary(op, invert, left, right) => {
+                let kind = left.ty.clone();
+                left.emit(code);
+                right.emit(code);
+                code.push(Instruction::Typed(op, kind));
+                if invert {
+                    code.push(Instruction::Simple(0x23));
+                }
+            }
+            Node::ShortCircuit(and, left, right) => {
+                left.emit(code);
+                let branch = jump(code, 0x31);
+                let end = if and {
+                    right.emit(code);
+                    let end = jump(code, 0x30);
+                    patch(code, branch);
+                    code.push(Instruction::Constant(BOOL.into(), Literal::Bool(false)));
+                    end
+                } else {
+                    code.push(Instruction::Constant(BOOL.into(), Literal::Bool(true)));
+                    let end = jump(code, 0x30);
+                    patch(code, branch);
+                    right.emit(code);
+                    end
+                };
+                patch(code, end);
+            }
+            Node::Host(op, arg) => {
+                arg.emit(code);
+                code.push(Instruction::Host(op, None));
+            }
+            Node::Count(view, kind, out) => {
+                view.emit(code);
+                code.push(Instruction::Host(10, Some(kind)));
+                code.push(Instruction::Index(0x03, out));
+            }
+        }
+    }
+}
+
+pub(super) fn parse(
+    mut tokens: Tokens<'_>,
+    schema: &Schema,
+    entries: &BTreeMap<String, Entry>,
+    compiled: &mut BTreeMap<String, Function>,
+) -> Result<()> {
+    while tokens.peek().kind != Kind::End {
+        tokens.expect("ea_policy_result_t")?;
+        let name = tokens.identifier()?;
+        let entry = entries
+            .get(name)
+            .ok_or_else(|| tokens.error(&format!("unknown policy function {name}")))?;
+        if compiled.contains_key(name) {
+            return Err(tokens.error(&format!("duplicate function {name}")));
+        }
+        let compiler = Compiler {
+            tokens: &mut tokens,
+            schema,
+            entry,
+            variables: Vec::new(),
+            function: Function {
+                params: Vec::new(),
+                locals: Vec::new(),
+                code: Vec::new(),
+            },
+        };
+        compiled.insert(name.into(), compiler.parse()?);
+    }
+    Ok(())
+}
+
+struct Compiler<'a, 's> {
+    tokens: &'a mut Tokens<'s>,
+    schema: &'a Schema,
+    entry: &'a Entry,
+    variables: Vec<(String, Binding)>,
+    function: Function,
+}
+
+impl Compiler<'_, '_> {
+    fn parse(mut self) -> Result<Function> {
+        self.tokens.expect("(")?;
+        if self.entry.role == Role::Invariant {
+            self.parameter("ea_state_t", VIEW, true)?;
+        } else {
+            self.parameter("ea_context_t", CONTEXT, true)?;
+        }
+        if let Some(request) = &self.entry.request {
+            self.tokens.expect(",")?;
+            self.parameter(&format!("{}_t", idl::c_prefix(request)), request, true)?;
+        }
+        if self.entry.role == Role::Transition {
+            self.tokens.expect(",")?;
+            self.parameter("ea_transition_t", TRANSITION, false)?;
+        }
+        self.tokens.expect(")")?;
+        if !self.block(0)? {
+            return Err(self
+                .tokens
+                .error("policy function can reach its end without a return"));
+        }
+        Ok(self.function)
+    }
+
+    fn parameter(&mut self, c_type: &str, ty: &str, read_only: bool) -> Result<()> {
+        let leading_const = self.tokens.eat("const");
+        self.tokens.expect(c_type)?;
+        let trailing_const = self.tokens.eat("const");
+        if (leading_const || trailing_const) != read_only || (leading_const && trailing_const) {
+            return Err(self
+                .tokens
+                .error("policy parameter qualifiers do not match its role"));
+        }
+        self.tokens.expect("*")?;
+        let name = self.tokens.identifier()?;
+        let slot = self.function.params.len();
+        self.add(name, slot, ty, true, true)?;
+        self.function.params.push(ty.into());
+        Ok(())
+    }
+
+    fn add(
+        &mut self,
+        name: &str,
+        slot: usize,
+        ty: &str,
+        read_only: bool,
+        pointer: bool,
+    ) -> Result<()> {
+        if name.starts_with("ea_")
+            || self.binding(name).is_some()
+            || constant(self.schema, name).is_some()
+            || self.c_type(name).is_some()
+            || reserved_c_name(name)
+        {
+            return Err(self
+                .tokens
+                .error("reserved, duplicate, or shadowed C variable name"));
+        }
+        self.variables.push((
+            name.into(),
+            Binding {
+                slot,
+                ty: ty.into(),
+                read_only,
+                pointer,
+            },
+        ));
+        Ok(())
+    }
+
+    fn binding(&self, name: &str) -> Option<&Binding> {
+        self.variables
+            .iter()
+            .rev()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value)
+    }
+
+    fn block(&mut self, level: usize) -> Result<bool> {
+        if level > MAX_NESTING {
+            return Err(Error::Limit);
+        }
+        self.tokens.expect("{")?;
+        let count = self.variables.len();
+        let mut returns = false;
+        while !self.tokens.eat("}") {
+            if returns {
+                return Err(self
+                    .tokens
+                    .error("unreachable C statements are unsupported"));
+            }
+            returns = self.statement(level + 1, true)?;
+        }
+        self.variables.truncate(count);
+        Ok(returns)
+    }
+
+    fn statement(&mut self, level: usize, declaration_allowed: bool) -> Result<bool> {
+        if level > MAX_NESTING {
+            return Err(Error::Limit);
+        }
+        if self.tokens.at("{") {
+            return self.block(level);
+        }
+        if self.tokens.eat("return") {
+            let value = self.expression(1, 0)?;
+            self.tokens.expect(";")?;
+            if value.ty != POLICY {
+                return Err(self.tokens.error("policy must return an EA_POLICY_* value"));
+            }
+            value.emit(&mut self.function.code);
+            self.function.code.push(Instruction::Simple(0x33));
+            return Ok(true);
+        }
+        if self.tokens.eat("if") {
+            let condition = self.condition()?;
+            condition.emit(&mut self.function.code);
+            let otherwise = jump(&mut self.function.code, 0x31);
+            let then_returns = self.statement(level + 1, false)?;
+            if self.tokens.eat("else") {
+                let end = (!then_returns).then(|| jump(&mut self.function.code, 0x30));
+                patch(&mut self.function.code, otherwise);
+                let else_returns = self.statement(level + 1, false)?;
+                if let Some(end) = end {
+                    patch(&mut self.function.code, end);
+                }
+                return Ok(then_returns && else_returns);
+            }
+            patch(&mut self.function.code, otherwise);
+            return Ok(false);
+        }
+        if self.tokens.eat("while") {
+            let start = self.function.code.len();
+            let condition = self.condition()?;
+            condition.emit(&mut self.function.code);
+            let end = jump(&mut self.function.code, 0x31);
+            if !self.statement(level + 1, false)? {
+                self.function.code.push(Instruction::Index(0x30, start));
+            }
+            patch(&mut self.function.code, end);
+            return Ok(false);
+        }
+
+        let read_only = self.tokens.eat("const");
+        let token = self.tokens.peek();
+        if token.kind == Kind::Name
+            && let Some(kind) = self.c_type(token.text)
+        {
+            if !declaration_allowed || !is_scalar(&self.schema.types[&kind]) {
+                return Err(self.tokens.error("unsupported local declaration"));
+            }
+            self.tokens.next();
+            let name = self.tokens.identifier()?;
+            if self.binding(name).is_some() {
+                return Err(self
+                    .tokens
+                    .error("C local would shadow an existing binding"));
+            }
+            let slot = self.function.params.len() + self.function.locals.len();
+            if slot >= 256 {
+                return Err(Error::Limit);
+            }
+            self.tokens.expect("=")?;
+            let value = self.expression(1, 0)?;
+            let value = self.convert(value, &kind)?;
+            self.tokens.expect(";")?;
+            self.add(name, slot, &kind, read_only, false)?;
+            self.function.locals.push(kind);
+            value.emit(&mut self.function.code);
+            self.function.code.push(Instruction::Index(0x03, slot));
+            return Ok(false);
+        }
+        if read_only {
+            return Err(self.tokens.error("unsupported const declaration"));
+        }
+        let name = self.tokens.identifier()?;
+        let binding = self.binding(name).ok_or_else(|| {
+            self.tokens
+                .error("unsupported statement or undeclared variable")
+        })?;
+        if binding.read_only {
+            return Err(self
+                .tokens
+                .error("cannot assign to a const local or policy parameter"));
+        }
+        let (slot, ty) = (binding.slot, binding.ty.clone());
+        self.tokens.expect("=")?;
+        let value = self.expression(1, 0)?;
+        let value = self.convert(value, &ty)?;
+        self.tokens.expect(";")?;
+        value.emit(&mut self.function.code);
+        self.function.code.push(Instruction::Index(0x03, slot));
+        Ok(false)
+    }
+
+    fn condition(&mut self) -> Result<Expr> {
+        self.tokens.expect("(")?;
+        let value = self.expression(1, 0)?;
+        self.tokens.expect(")")?;
+        self.convert(value, BOOL)
+    }
+
+    fn expression(&mut self, minimum: u8, level: usize) -> Result<Expr> {
+        if level > MAX_NESTING {
+            return Err(Error::Limit);
+        }
+        let mut left = if self.tokens.eat("!") {
+            let inner = self.expression(8, level + 1)?;
+            Expr::new(
+                BOOL,
+                Node::Unary(0x23, Box::new(self.convert(inner, BOOL)?)),
+            )?
+        } else if self.tokens.eat("-") {
+            let inner = self.expression(8, level + 1)?;
+            let promoted = self.promoted(&inner.ty)?;
+            let inner = self.convert(inner, &promoted)?;
+            let zero = Expr::new(&promoted, Node::Constant(Literal::Unsigned(0)))?;
+            Expr::new(
+                &promoted,
+                Node::Binary(0x11, false, Box::new(zero), Box::new(inner)),
+            )?
+        } else {
+            self.primary(level + 1)?
+        };
+        while self.tokens.peek().kind == Kind::Symbol {
+            let operator = self.tokens.peek().text;
+            let precedence = match operator {
+                "||" => 1,
+                "&&" => 2,
+                "==" | "!=" => 3,
+                "<" | "<=" | ">" | ">=" => 4,
+                "+" | "-" => 5,
+                "*" | "/" | "%" => 6,
+                _ => break,
+            };
+            if precedence < minimum {
+                break;
+            }
+            self.tokens.next();
+            let right = self.expression(precedence + 1, level + 1)?;
+            left = self.binary(operator, left, right)?;
+        }
+        Ok(left)
+    }
+
+    fn primary(&mut self, level: usize) -> Result<Expr> {
+        let token = self.tokens.next();
+        let (mut value, mut pointer) = match token.kind {
+            Kind::Number => (
+                number(token.text)
+                    .ok_or_else(|| self.tokens.error("unsupported C integer literal"))?,
+                false,
+            ),
+            Kind::Name if self.tokens.eat("(") => (self.call(token.text, level)?, false),
+            Kind::Name => {
+                if let Some(binding) = self.binding(token.text) {
+                    (
+                        Expr::new(&binding.ty, Node::Local(binding.slot))?,
+                        binding.pointer,
+                    )
+                } else if let Some((ty, literal)) = constant(self.schema, token.text) {
+                    (Expr::new(ty, Node::Constant(literal))?, false)
+                } else {
+                    return Err(self.tokens.error(&format!("unknown C name {}", token.text)));
+                }
+            }
+            Kind::Symbol if token.text == "(" => {
+                let value = self.expression(1, level)?;
+                self.tokens.expect(")")?;
+                (value, false)
+            }
+            _ => return Err(self.tokens.error("expected a supported C expression")),
+        };
+        while self.tokens.at(".") || self.tokens.at("->") {
+            let selector = self.tokens.next().text;
+            if pointer != (selector == "->") {
+                return Err(self
+                    .tokens
+                    .error("wrong member access operator for this value"));
+            }
+            let field = self.tokens.identifier()?;
+            let Type::Record { fields, .. } = &self.schema.types[&value.ty] else {
+                return Err(self.tokens.error("member access requires a record"));
+            };
+            let (index, (_, ty)) = fields
+                .iter()
+                .enumerate()
+                .find(|(_, (name, _))| name == field)
+                .ok_or_else(|| self.tokens.error(&format!("unknown record field {field}")))?;
+            value = Expr::new(ty, Node::Field(Box::new(value), index))?;
+            pointer = false;
+        }
+        if pointer && !matches!(self.schema.types[&value.ty], Type::Handle(_)) {
+            return Err(self
+                .tokens
+                .error("request pointer must be used through a typed field"));
+        }
+        Ok(value)
+    }
+
+    fn call(&mut self, name: &str, level: usize) -> Result<Expr> {
+        let input = self.expression(1, level)?;
+        match name {
+            "ea_context_mode" | "ea_context_before" if input.ty == CONTEXT => {
+                self.tokens.expect(")")?;
+                let (op, result) = if name == "ea_context_mode" {
+                    (2, MODE)
+                } else {
+                    (3, VIEW)
+                };
+                return Expr::new(result, Node::Host(op, Box::new(input)));
+            }
+            _ => {}
+        }
+        let kind = self
+            .schema
+            .types
+            .iter()
+            .find_map(|(kind, descriptor)| {
+                if matches!(
+                    descriptor,
+                    Type::Record {
+                        lifecycle: Some(_),
+                        ..
+                    }
+                ) && name == format!("{}_count", idl::c_prefix(kind))
+                {
+                    Some(kind)
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| self.tokens.error(&format!("unsupported C call {name}")))?;
+        if input.ty != VIEW || !self.entry.reads.contains(kind) {
+            return Err(self
+                .tokens
+                .error("count requires a View and a declared reads target"));
+        }
+        self.tokens.expect(",")?;
+        self.tokens.expect("&")?;
+        let name = self.tokens.identifier()?;
+        let out = self
+            .binding(name)
+            .ok_or_else(|| self.tokens.error("unknown out variable"))?;
+        if out.ty != U64 || out.read_only || out.pointer {
+            return Err(self
+                .tokens
+                .error("count requires an initialized mutable uint64_t output"));
+        }
+        let slot = out.slot;
+        self.tokens.expect(")")?;
+        Expr::new(STATUS, Node::Count(Box::new(input), kind.clone(), slot))
+    }
+
+    fn binary(&self, operator: &str, left: Expr, right: Expr) -> Result<Expr> {
+        if matches!(operator, "&&" | "||") {
+            return Expr::new(
+                BOOL,
+                Node::ShortCircuit(
+                    operator == "&&",
+                    Box::new(self.convert(left, BOOL)?),
+                    Box::new(self.convert(right, BOOL)?),
+                ),
+            );
+        }
+        if (left.has_out && !matches!(right.node, Node::Constant(_)))
+            || (right.has_out && !matches!(left.node, Node::Constant(_)))
+        {
+            return Err(self
+                .tokens
+                .error("expression has an unsequenced output call"));
+        }
+        let (op, invert) = match operator {
+            "+" => (0x10, false),
+            "-" => (0x11, false),
+            "*" => (0x12, false),
+            "/" => (0x13, false),
+            "%" => (0x14, false),
+            "==" => (0x20, false),
+            "!=" => (0x20, true),
+            "<" => (0x21, false),
+            "<=" => (0x22, false),
+            ">" => (0x22, true),
+            ">=" => (0x21, true),
+            _ => unreachable!(),
+        };
+        let common = if op == 0x20
+            && left.ty == right.ty
+            && matches!(self.schema.types[&left.ty], Type::Bool | Type::Enum(_))
+        {
+            left.ty.clone()
+        } else {
+            self.common_integer(&left.ty, &right.ty)?
+        };
+        let result = if op >= 0x20 { BOOL } else { &common };
+        Expr::new(
+            result,
+            Node::Binary(
+                op,
+                invert,
+                Box::new(self.convert(left, &common)?),
+                Box::new(self.convert(right, &common)?),
+            ),
+        )
+    }
+
+    fn convert(&self, value: Expr, target: &str) -> Result<Expr> {
+        if value.ty == target {
+            return Ok(value);
+        }
+        let source = &self.schema.types[&value.ty];
+        let target_type = &self.schema.types[target];
+        if !is_numeric(source) || !is_numeric(target_type) {
+            return Err(self
+                .tokens
+                .error("conversion between incompatible EA types"));
+        }
+        Expr::new(target, Node::Unary(0x1c, Box::new(value)))
+    }
+
+    fn common_integer(&self, left: &str, right: &str) -> Result<String> {
+        let l = self.promoted(left)?;
+        let r = self.promoted(right)?;
+        let (lb, ls) = self.integer_kind(&l)?;
+        let (rb, rs) = self.integer_kind(&r)?;
+        let bits = lb.max(rb);
+        let signed = if ls == rs {
+            ls
+        } else if lb == rb {
+            false
+        } else if lb > rb {
+            ls
+        } else {
+            rs
+        };
+        Ok(format!("::ea::{}{bits}", if signed { 'I' } else { 'U' }))
+    }
+
+    fn promoted(&self, ty: &str) -> Result<String> {
+        if ty == BOOL {
+            return Ok(I32.into());
+        }
+        let (bits, _) = self.integer_kind(ty)?;
+        Ok(if bits < 32 { I32 } else { ty }.into())
+    }
+
+    fn integer_kind(&self, ty: &str) -> Result<(u8, bool)> {
+        match self.schema.types[ty] {
+            Type::Integer { bits, signed } => Ok((bits, signed)),
+            _ => Err(self.tokens.error("expected fixed-width integer operands")),
+        }
+    }
+
+    fn c_type(&self, name: &str) -> Option<String> {
+        let core = match name {
+            "int" | "int32_t" => Some(I32),
+            "uint32_t" => Some(U32),
+            "int64_t" => Some(I64),
+            "uint64_t" => Some(U64),
+            "int8_t" => Some("::ea::I8"),
+            "uint8_t" => Some("::ea::U8"),
+            "int16_t" => Some("::ea::I16"),
+            "uint16_t" => Some("::ea::U16"),
+            "bool" => Some(BOOL),
+            "ea_policy_result_t" => Some(POLICY),
+            "ea_api_status_t" => Some(STATUS),
+            "ea_request_mode_t" => Some(MODE),
+            _ => None,
+        };
+        core.map(str::to_owned).or_else(|| {
+            self.schema.types.iter().find_map(|(kind, descriptor)| {
+                (matches!(descriptor, Type::Enum(_))
+                    && !kind.starts_with("::ea::")
+                    && format!("{}_t", idl::c_prefix(kind)) == name)
+                    .then(|| kind.clone())
+            })
+        })
+    }
+}
+
+fn is_numeric(ty: &Type) -> bool {
+    matches!(ty, Type::Integer { .. } | Type::Bool)
+}
+
+fn is_scalar(ty: &Type) -> bool {
+    is_numeric(ty) || matches!(ty, Type::Enum(_))
+}
+
+fn constant<'a>(schema: &'a Schema, name: &str) -> Option<(&'a str, Literal)> {
+    if matches!(name, "true" | "false") {
+        return Some((BOOL, Literal::Bool(name == "true")));
+    }
+    for (ty, descriptor) in &schema.types {
+        if let Type::Enum(entries) = descriptor {
+            let prefix = match ty.as_str() {
+                POLICY | STATUS => "EA".into(),
+                MODE => "EA_AUTH".into(),
+                _ => idl::c_prefix(ty),
+            };
+            if let Some(member) = name
+                .strip_prefix(&prefix)
+                .and_then(|name| name.strip_prefix('_'))
+                && let Some((_, value)) = entries.iter().find(|(variant, _)| member == variant)
+            {
+                return Some((ty, Literal::Unsigned((*value).into())));
+            }
+        }
+    }
+    None
+}
+
+fn number(text: &str) -> Option<Expr> {
+    let end = text.trim_end_matches(['u', 'U', 'l', 'L']).len();
+    let digits = &text[..end];
+    let suffix = &text[end..];
+    if suffix.contains("lL") || suffix.contains("Ll") {
+        return None;
+    }
+    let value = integer(digits)?;
+    let non_decimal = digits.len() > 1 && digits.starts_with('0');
+    let ty = match suffix.to_ascii_lowercase().as_str() {
+        "" if i32::try_from(value).is_ok() => I32,
+        "" if non_decimal && u32::try_from(value).is_ok() => U32,
+        "" | "ll" if i64::try_from(value).is_ok() => I64,
+        "" | "ll" if non_decimal => U64,
+        "u" if u32::try_from(value).is_ok() => U32,
+        "u" | "ull" | "llu" => U64,
+        _ => return None,
+    };
+    Expr::new(ty, Node::Constant(Literal::Unsigned(value))).ok()
+}
+
+fn jump(code: &mut Vec<Instruction>, op: u8) -> usize {
+    let index = code.len();
+    code.push(Instruction::Index(op, 0));
+    index
+}
+
+fn patch(code: &mut [Instruction], index: usize) {
+    let target = code.len();
+    let Instruction::Index(_, address) = &mut code[index] else {
+        unreachable!()
+    };
+    *address = target;
+}
