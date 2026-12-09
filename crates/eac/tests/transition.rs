@@ -231,3 +231,78 @@ fn creates_a_typed_object_and_uses_the_reference_only_after_success() {
             .contains("mutable output of the target reference type")
     );
 }
+
+#[test]
+fn compiles_declared_object_reads_with_typed_outputs() {
+    let idl = IDL.replace(
+        "        @ea::writes(\"::inventory::Item\")",
+        "        @ea::writes(\"::inventory::Item\")\n        @ea::reads(\"::inventory::Item\")",
+    );
+    let anchor = "    if (request->flags > 5u)\n        return EA_POLICY_REJECT;";
+    let reads = r#"
+    uint64_t size = 0;
+    if (ea_inventory_Item_count(ea_context_before(ctx), &size) != EA_API_OK)
+        return EA_POLICY_ERROR;
+    if (size == 0u)
+        return EA_POLICY_REJECT;
+    ea_inventory_ItemRef_t selected;
+    if (ea_inventory_Item_ref_at(ea_context_before(ctx), 0u, &selected) != EA_API_OK)
+        return EA_POLICY_ERROR;
+    bool exists = false;
+    if (ea_inventory_Item_exists(ea_context_before(ctx), selected, &exists) != EA_API_OK)
+        return EA_POLICY_ERROR;
+    ea_inventory_Item_t item = { 0u, { false, 0u } };
+    if (ea_inventory_Item_read(ea_context_before(ctx), selected, &item) != EA_API_OK)
+        return EA_POLICY_ERROR;
+    if (!exists || item.value < request->value)
+        return EA_POLICY_REJECT;"#;
+    let policy = C.replace(anchor, reads);
+    let artifact = inventory(&idl, &policy).unwrap();
+    for host in 10..=13 {
+        assert!(
+            artifact
+                .windows(4)
+                .any(|bytes| bytes == [0x83, 0x18, 0x34, host])
+        );
+    }
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let signed = sign(&artifact, &key).unwrap();
+    verify(&signed, key.verifying_key().as_bytes()).unwrap();
+
+    assert!(
+        inventory(IDL, &policy)
+            .unwrap_err()
+            .to_string()
+            .contains("declared reads target")
+    );
+    let unguarded = policy.replace(
+        "_ref_at(ea_context_before(ctx), 0u, &selected) !=",
+        "_ref_at(ea_context_before(ctx), 0u, &selected) ==",
+    );
+    assert!(
+        inventory(&idl, &unguarded)
+            .unwrap_err()
+            .to_string()
+            .contains("reference may be uninitialized")
+    );
+    let wrong_object = policy.replace(
+        "_exists(ea_context_before(ctx), selected,",
+        "_exists(ea_context_before(ctx), request->other,",
+    );
+    assert!(
+        inventory(&idl, &wrong_object)
+            .unwrap_err()
+            .to_string()
+            .contains("reference to its target type")
+    );
+    let wrong_output = policy.replace(
+        "_read(ea_context_before(ctx), selected, &item)",
+        "_read(ea_context_before(ctx), selected, &size)",
+    );
+    assert!(
+        inventory(&idl, &wrong_output)
+            .unwrap_err()
+            .to_string()
+            .contains("mutable output of the declared type")
+    );
+}

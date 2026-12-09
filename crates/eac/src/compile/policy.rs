@@ -69,9 +69,8 @@ enum Node {
     Binary(u8, bool, Box<Expr>, Box<Expr>),
     ShortCircuit(bool, Box<Expr>, Box<Expr>),
     Host(u8, Box<Expr>),
-    Count(Box<Expr>, String, usize),
     Construct(Vec<Expr>),
-    ObjectChange(u8, String, Vec<Expr>, Option<usize>),
+    TypedHost(u8, String, Vec<Expr>, Option<usize>),
 }
 
 impl Expr {
@@ -81,7 +80,6 @@ impl Expr {
             Node::Field(inner, _) | Node::Unary(_, inner) | Node::Host(_, inner) => {
                 (1 + inner.depth, inner.stack, inner.has_side_effect)
             }
-            Node::Count(view, _, _) => (1 + view.depth, view.stack.max(2), true),
             Node::Binary(_, _, left, right) => (
                 1 + left.depth.max(right.depth),
                 left.stack.max(1 + right.stack),
@@ -92,7 +90,7 @@ impl Expr {
                 left.stack.max(right.stack),
                 left.has_side_effect || right.has_side_effect,
             ),
-            Node::Construct(values) | Node::ObjectChange(_, _, values, _) => {
+            Node::Construct(values) | Node::TypedHost(_, _, values, _) => {
                 let depth = values.iter().map(|value| value.depth).max().unwrap_or(0);
                 let stack = values
                     .iter()
@@ -100,7 +98,16 @@ impl Expr {
                     .map(|(index, value)| index + value.stack)
                     .max()
                     .unwrap_or(1);
-                (1 + depth, stack, matches!(node, Node::ObjectChange(..)))
+                let output_stack = if matches!(node, Node::TypedHost(_, _, _, Some(_))) {
+                    2
+                } else {
+                    1
+                };
+                (
+                    1 + depth,
+                    stack.max(output_stack),
+                    matches!(node, Node::TypedHost(..)),
+                )
             }
         };
         if depth > MAX_NESTING || stack > 256 {
@@ -115,12 +122,12 @@ impl Expr {
         })
     }
 
-    fn creation_guard(&self) -> Option<(usize, bool)> {
+    fn output_guard(&self) -> Option<(usize, bool)> {
         let Node::Binary(0x20, inverted, left, right) = &self.node else {
             return None;
         };
         for (call, status) in [(left, right), (right, left)] {
-            if let Node::ObjectChange(20, _, _, Some(slot)) = &call.node
+            if let Node::TypedHost(_, _, _, Some(slot)) = &call.node
                 && status.ty == STATUS
                 && matches!(status.node, Node::Constant(Literal::Unsigned(0)))
             {
@@ -178,24 +185,19 @@ impl Expr {
                 arg.emit(code);
                 code.push(Instruction::Host(op, None));
             }
-            Node::Count(view, kind, out) => {
-                view.emit(code);
-                code.push(Instruction::Host(10, Some(kind)));
-                code.push(Instruction::Index(0x03, out));
-            }
             Node::Construct(values) => {
                 for value in values {
                     value.emit(code);
                 }
                 code.push(Instruction::Typed(0x0b, self.ty));
             }
-            Node::ObjectChange(opcode, kind, arguments, output) => {
+            Node::TypedHost(opcode, kind, arguments, output) => {
                 for argument in arguments {
                     argument.emit(code);
                 }
                 code.push(Instruction::Host(opcode, Some(kind)));
-                // CREATE pushes ApiStatus then Ref on success. Host failures
-                // terminate the policy with its sticky fault.
+                // These calls push ApiStatus followed by the typed output.
+                // Fatal host failures prevent a successful evaluation.
                 if let Some(slot) = output {
                     code.push(Instruction::Index(0x03, slot));
                 }
@@ -435,7 +437,7 @@ impl Compiler<'_, '_> {
             .initialized = true;
     }
 
-    fn apply_creation_guard(&mut self, guard: Option<(usize, bool)>, branch: bool) {
+    fn apply_output_guard(&mut self, guard: Option<(usize, bool)>, branch: bool) {
         if let Some((slot, success)) = guard
             && branch == success
         {
@@ -565,15 +567,15 @@ impl Compiler<'_, '_> {
         }
         if self.tokens.eat("if") {
             let condition = self.condition()?;
-            let guard = condition.creation_guard();
+            let guard = condition.output_guard();
             condition.emit(&mut self.function.code);
             let otherwise = jump(&mut self.function.code, 0x31);
             let incoming = self.initialization();
-            self.apply_creation_guard(guard, true);
+            self.apply_output_guard(guard, true);
             let then_returns = self.statement(level + 1, false)?;
             let then_state = self.initialization();
             self.restore_initialization(incoming);
-            self.apply_creation_guard(guard, false);
+            self.apply_output_guard(guard, false);
             let (else_returns, end) = if self.tokens.eat("else") {
                 let end = (!then_returns).then(|| jump(&mut self.function.code, 0x30));
                 patch(&mut self.function.code, otherwise);
@@ -599,17 +601,17 @@ impl Compiler<'_, '_> {
         if self.tokens.eat("while") {
             let start = self.function.code.len();
             let condition = self.condition()?;
-            let guard = condition.creation_guard();
+            let guard = condition.output_guard();
             condition.emit(&mut self.function.code);
             let end = jump(&mut self.function.code, 0x31);
             let incoming = self.initialization();
-            self.apply_creation_guard(guard, true);
+            self.apply_output_guard(guard, true);
             if !self.statement(level + 1, false)? {
                 self.function.code.push(Instruction::Index(0x30, start));
             }
             patch(&mut self.function.code, end);
             self.restore_initialization(incoming);
-            self.apply_creation_guard(guard, false);
+            self.apply_output_guard(guard, false);
             return Ok(false);
         }
 
@@ -834,20 +836,23 @@ impl Compiler<'_, '_> {
 
     fn call(&mut self, name: &str, level: usize) -> Result<Expr> {
         let input = self.expression(1, level)?;
-        match name {
-            "ea_context_mode" | "ea_context_before" if input.ty == CONTEXT => {
+        if input.ty == CONTEXT {
+            let accessor = match name {
+                "ea_context_mode" => Some((2, MODE)),
+                "ea_context_before" => Some((3, VIEW)),
+                "ea_context_after" => Some((4, VIEW)),
+                _ => None,
+            };
+            if let Some((opcode, result)) = accessor {
                 self.tokens.expect(")")?;
-                let (op, result) = if name == "ea_context_mode" {
-                    (2, MODE)
-                } else {
-                    (3, VIEW)
-                };
-                return Expr::new(result, Node::Host(op, Box::new(input)));
+                return Expr::new(result, Node::Host(opcode, Box::new(input)));
             }
-            _ => {}
         }
         let (prefix, opcode) = [
             ("_count", 10),
+            ("_ref_at", 11),
+            ("_exists", 12),
+            ("_read", 13),
             ("_create", 20),
             ("_update", 21),
             ("_destroy", 22),
@@ -870,13 +875,33 @@ impl Compiler<'_, '_> {
                 .then_some(kind)
             })
             .ok_or_else(|| self.tokens.error(&format!("unsupported C call {name}")))?;
-        if opcode != 10 {
-            return self.object_change(kind, opcode, input, level);
+        if opcode <= 13 {
+            return self.object_read(kind, opcode, input, level);
         }
-        if input.ty != VIEW || !self.entry.reads.contains(kind) {
+        self.object_change(kind, opcode, input, level)
+    }
+
+    fn object_read(&mut self, kind: &str, opcode: u8, view: Expr, level: usize) -> Result<Expr> {
+        if view.ty != VIEW || !self.entry.reads.contains(kind) {
             return Err(self
                 .tokens
-                .error("count requires a View and a declared reads target"));
+                .error("object reads require a View and a declared reads target"));
+        }
+        let mut arguments = vec![view];
+        if opcode != 10 {
+            self.tokens.expect(",")?;
+            let arg = self.expression(1, level)?;
+            let arg = if opcode == 11 {
+                self.convert(arg, U64)?
+            } else if matches!(&self.schema.types[&arg.ty], Type::Reference(object) if object == kind)
+            {
+                arg
+            } else {
+                return Err(self
+                    .tokens
+                    .error("object read requires a reference to its target type"));
+            };
+            arguments.push(arg);
         }
         self.tokens.expect(",")?;
         self.tokens.expect("&")?;
@@ -884,14 +909,24 @@ impl Compiler<'_, '_> {
         let out = self
             .binding(name)
             .ok_or_else(|| self.tokens.error("unknown out variable"))?;
-        if out.ty != U64 || out.read_only || out.pointer {
+        let output_type = match opcode {
+            10 => out.ty == U64,
+            11 => matches!(&self.schema.types[&out.ty], Type::Reference(object) if object == kind),
+            12 => out.ty == BOOL,
+            13 => out.ty == kind,
+            _ => unreachable!(),
+        };
+        if !output_type || out.read_only || out.pointer {
             return Err(self
                 .tokens
-                .error("count requires an initialized mutable uint64_t output"));
+                .error("object read requires a mutable output of the declared type"));
         }
         let slot = out.slot;
         self.tokens.expect(")")?;
-        Expr::new(STATUS, Node::Count(Box::new(input), kind.clone(), slot))
+        Expr::new(
+            STATUS,
+            Node::TypedHost(opcode, kind.into(), arguments, Some(slot)),
+        )
     }
 
     fn object_change(
@@ -959,7 +994,7 @@ impl Compiler<'_, '_> {
         self.tokens.expect(")")?;
         Expr::new(
             STATUS,
-            Node::ObjectChange(opcode, kind.into(), arguments, output),
+            Node::TypedHost(opcode, kind.into(), arguments, output),
         )
     }
 
