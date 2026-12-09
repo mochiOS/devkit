@@ -44,6 +44,7 @@ fn main() -> ExitCode {
             eprintln!(
                 "       eac bind --idl FILE --lang c|rust --out-dir DIR [--module NAME] [--import EAM]"
             );
+            eprintln!("       eac catalog --output FILE --module EAM KEY [--module EAM KEY]...");
             eprintln!("       eac sign --input FILE --key SEED --output FILE");
             eprintln!("       eac verify --input FILE --public-key KEY [--import EAM]");
             ExitCode::from(2)
@@ -57,6 +58,11 @@ fn main() -> ExitCode {
 
 fn run(args: &[OsString]) -> Result<(), CliError> {
     match args {
+        [command, output_flag, output, options @ ..]
+            if command == "catalog" && output_flag == "--output" =>
+        {
+            catalog(Path::new(output), options)?;
+        }
         [command, options @ ..] if command == "bind" => bind(options)?,
         [command, options @ ..] if command == "compile" || command == "check" => {
             compile(options, command == "compile")?;
@@ -109,6 +115,38 @@ fn run(args: &[OsString]) -> Result<(), CliError> {
         }
         _ => return Err(CliError::Usage),
     }
+    Ok(())
+}
+
+fn catalog(output: &Path, args: &[OsString]) -> Result<(), CliError> {
+    let modules = args.chunks_exact(3);
+    if !modules.remainder().is_empty() || modules.len() == 0 {
+        return Err(CliError::Usage);
+    }
+    if modules.len() > MAX_IMPORTS {
+        return Err(Error::Limit.into());
+    }
+    let mut remaining = MAX_IMPORT_BYTES;
+    let mut files = Vec::with_capacity(modules.len());
+    for module in modules {
+        let [flag, path, key_path] = module else {
+            unreachable!()
+        };
+        if flag != "--module" {
+            return Err(CliError::Usage);
+        }
+        let key: [u8; 32] = read(Path::new(key_path), 32)?
+            .try_into()
+            .map_err(|_| Error::Format("public key must be 32 bytes"))?;
+        let bytes = read(Path::new(path), remaining.min(MAX_EAM_SIZE))?;
+        remaining -= bytes.len();
+        files.push((bytes, key));
+    }
+    let modules: Vec<_> = files
+        .iter()
+        .map(|(bytes, key)| (bytes.as_slice(), key))
+        .collect();
+    write_new(output, &eac::create_boot_catalog(&modules)?)?;
     Ok(())
 }
 

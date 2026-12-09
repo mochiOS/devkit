@@ -1,3 +1,5 @@
+mod catalog;
+pub use catalog::create_boot_catalog;
 mod cbor;
 mod compile;
 pub use compile::{Source, bind_c, bind_rust, compile, compile_with_imports};
