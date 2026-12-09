@@ -3,6 +3,7 @@ members = [
     "crates/file-publication",
     "crates/linker-driver",
     "crates/msign",
+    "crates/eac",
     "crates/mpack",
     "crates/kome",
     "crates/development-pki",

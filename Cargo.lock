@@ -757,6 +757,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
+name = "eac"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "mochios-file-publication",
+ "sha2",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "ed25519"
 version = "2.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5179,6 +5190,10 @@ dependencies = [
 ]
 
 [[patch.unused]]
+name = "bootui"
+version = "0.1.0"
+
+[[patch.unused]]
 name = "mnu"
 version = "0.1.0"
 
@@ -5187,8 +5202,8 @@ name = "plugkit"
 version = "0.1.0"
 
 [[patch.unused]]
-name = "mochios-mdriver-protocol"
-version = "0.1.0"
+name = "ext4plus"
+version = "0.1.0-rc.2"
 
 [[patch.unused]]
 name = "mochi-user-newlib-runtime"
@@ -5255,12 +5270,24 @@ name = "mboot-protocol"
 version = "0.1.0"
 
 [[patch.unused]]
-name = "bootui"
+name = "mochios-appcore"
 version = "0.1.0"
 
 [[patch.unused]]
-name = "ext4plus"
-version = "0.1.0-rc.2"
+name = "mochios-device-consent"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "mochios-file-publication"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "mochios-linker-driver"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "mochios-mdriver-protocol"
+version = "0.1.0"
 
 [[patch.unused]]
 name = "mochios-boot-selection"
