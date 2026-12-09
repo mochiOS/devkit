@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "version": "27.0-dp.1-shared.11",
+  "version": "27.0-dp.1-shared.12",
   "target": "x86_64-unknown-mochios",
   "abi": "mochios-1",
   "host": "x86_64-linux-gnu-ubuntu24.04",
@@ -63,7 +63,7 @@
     {
       "name": "libicu74",
       "version": "74.2-1ubuntu3.1",
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/i/icu/libicu74_74.2-1ubuntu3.1_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20240826T073356Z/pool/main/i/icu/libicu74_74.2-1ubuntu3.1_amd64.deb",
       "sha256": "c9a70989678660eed9a1e904c74fa043da8bec8e2036856fc16e31ced79b04f8"
     },
     {
