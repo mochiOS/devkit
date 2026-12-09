@@ -1,0 +1,173 @@
+use eac::{Source, compile_with_imports, sign, verify, verify_with_imports};
+use ed25519_dalek::SigningKey;
+
+const IDL: &str = include_str!("fixtures/transition/inventory.idl");
+const C: &str = include_str!("fixtures/transition/inventory.c");
+
+fn build(module: &str, idl: &str, c: &str, imports: &[&[u8]]) -> eac::Result<Vec<u8>> {
+    compile_with_imports(
+        module,
+        "1.0.0",
+        &[Source {
+            name: "module.idl",
+            text: idl,
+        }],
+        &[Source {
+            name: "policy.c",
+            text: c,
+        }],
+        imports,
+    )
+}
+
+fn inventory(idl: &str, c: &str) -> eac::Result<Vec<u8>> {
+    build("::inventory", idl, c, &[])
+}
+
+#[test]
+fn compiles_and_signs_object_updates_and_destruction_with_typed_references() {
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let unsigned = inventory(IDL, C).unwrap();
+    let signed = sign(&unsigned, &key).unwrap();
+    verify(&signed, key.verifying_key().as_bytes()).unwrap();
+
+    let changed = C.replace(
+        "request->value, {request->active, request->flags}",
+        "12u, {request->active, request->flags}",
+    );
+    let changed = inventory(IDL, &changed).unwrap();
+    assert_ne!(&unsigned[24..56], &changed[24..56]);
+}
+
+#[test]
+fn requires_the_transition_role_declared_writes_and_exact_target_types() {
+    let without_writes = IDL.replace("@ea::writes(\"::inventory::Item\")", "");
+    assert!(
+        inventory(&without_writes, C)
+            .unwrap_err()
+            .to_string()
+            .contains("declared writes target")
+    );
+
+    let wrong_reference = C.replace("ref = request->target", "ref = request->other");
+    assert!(
+        inventory(IDL, &wrong_reference)
+            .unwrap_err()
+            .to_string()
+            .contains("incompatible EA types")
+    );
+
+    let raw_integer_ref = C.replace(
+        "destroy(transition, request->target)",
+        "destroy(transition, request->value)",
+    );
+    assert!(
+        inventory(IDL, &raw_integer_ref)
+            .unwrap_err()
+            .to_string()
+            .contains("requires a reference to the declared target type")
+    );
+
+    let wrong_attributes = C.replace(
+        "const ea_inventory_Item_t replacement",
+        "const ea_inventory_Other_t replacement",
+    );
+    assert!(
+        inventory(IDL, &wrong_attributes)
+            .unwrap_err()
+            .to_string()
+            .contains("local attributes value of the target type")
+    );
+
+    let wrong_role = C.replace(
+        "if (request->active)",
+        "if (ea_inventory_Item_destroy(ctx, request->target) != EA_API_OK)",
+    );
+    assert!(
+        inventory(IDL, &wrong_role)
+            .unwrap_err()
+            .to_string()
+            .contains("requires a Transition")
+    );
+}
+
+#[test]
+fn rejects_untyped_wrappers_and_protected_nested_reference_attributes() {
+    let bad_wrapper = IDL.replace(
+        "struct ItemRef { ea::ObjectRef value; };",
+        "struct ItemRef { uint64 value; };",
+    );
+    assert!(
+        inventory(&bad_wrapper, C)
+            .unwrap_err()
+            .to_string()
+            .contains("one ea::ObjectRef value field")
+    );
+    let bad_target = IDL.replace(
+        "@ea::reference(\"::inventory::Item\")",
+        "@ea::reference(\"::inventory::Details\")",
+    );
+    assert!(
+        inventory(&bad_target, C)
+            .unwrap_err()
+            .to_string()
+            .contains("must target a protected object")
+    );
+    let bad_attributes = IDL.replace("struct Details {", "struct Details { ItemRef owner;");
+    assert!(
+        inventory(&bad_attributes, C)
+            .unwrap_err()
+            .to_string()
+            .contains("protected attributes cannot contain references")
+    );
+    let forged = C.replace(
+        "const ea_inventory_ItemRef_t ref = request->target;",
+        "const ea_inventory_ItemRef_t ref = { 1u, 2u };",
+    );
+    assert!(
+        inventory(IDL, &forged)
+            .unwrap_err()
+            .to_string()
+            .contains("brace initializer requires a record type")
+    );
+    let generic_member = C.replace("ref = request->target", "ref = request->target.value");
+    assert!(
+        inventory(IDL, &generic_member)
+            .unwrap_err()
+            .to_string()
+            .contains("member access requires a record")
+    );
+}
+
+#[test]
+fn can_pin_a_foreign_object_and_its_reference_in_a_transition() {
+    let owner = inventory(IDL, C).unwrap();
+    let idl = r#"
+        module maintenance {
+            struct Request { ::inventory::ItemRef item; };
+            interface Operations {
+                @ea::effect
+                @ea::writes("::inventory::Item")
+                ea::OperationResult retire(in Request request);
+            };
+        };
+    "#;
+    let c = r#"
+        ea_policy_result_t ea_maintenance_Operations_retire_authorize(
+            const ea_context_t *ctx, const ea_maintenance_Request_t *request) {
+            return EA_POLICY_PASS;
+        }
+
+        ea_policy_result_t ea_maintenance_Operations_retire_transition(
+            const ea_context_t *ctx, const ea_maintenance_Request_t *request,
+            ea_transition_t *transition) {
+            if (ea_inventory_Item_destroy(transition, request->item) != EA_API_OK)
+                return EA_POLICY_ERROR;
+            return EA_POLICY_PASS;
+        }
+    "#;
+    let key = SigningKey::from_bytes(&[3; 32]);
+    let compiled = build("::maintenance", idl, c, &[&owner]).unwrap();
+    let signed = sign(&compiled, &key).unwrap();
+    verify_with_imports(&signed, key.verifying_key().as_bytes(), &[&owner]).unwrap();
+}

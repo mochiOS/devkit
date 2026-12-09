@@ -40,7 +40,8 @@ struct Expr {
     ty: String,
     node: Node,
     depth: usize,
-    has_out: bool,
+    stack: usize,
+    has_side_effect: bool,
 }
 
 enum Node {
@@ -52,29 +53,48 @@ enum Node {
     ShortCircuit(bool, Box<Expr>, Box<Expr>),
     Host(u8, Box<Expr>),
     Count(Box<Expr>, String, usize),
+    Construct(Vec<Expr>),
+    ObjectChange(u8, String, Vec<Expr>),
 }
 
 impl Expr {
     fn new(ty: &str, node: Node) -> Result<Self> {
-        let (depth, has_out) = match &node {
-            Node::Constant(_) | Node::Local(_) => (1, false),
+        let (depth, stack, has_side_effect) = match &node {
+            Node::Constant(_) | Node::Local(_) => (1, 1, false),
             Node::Field(inner, _) | Node::Unary(_, inner) | Node::Host(_, inner) => {
-                (1 + inner.depth, inner.has_out)
+                (1 + inner.depth, inner.stack, inner.has_side_effect)
             }
-            Node::Count(view, _, _) => (1 + view.depth, true),
-            Node::Binary(_, _, left, right) | Node::ShortCircuit(_, left, right) => (
+            Node::Count(view, _, _) => (1 + view.depth, view.stack.max(2), true),
+            Node::Binary(_, _, left, right) => (
                 1 + left.depth.max(right.depth),
-                left.has_out || right.has_out,
+                left.stack.max(1 + right.stack),
+                left.has_side_effect || right.has_side_effect,
             ),
+            Node::ShortCircuit(_, left, right) => (
+                1 + left.depth.max(right.depth),
+                left.stack.max(right.stack),
+                left.has_side_effect || right.has_side_effect,
+            ),
+            Node::Construct(values) | Node::ObjectChange(_, _, values) => {
+                let depth = values.iter().map(|value| value.depth).max().unwrap_or(0);
+                let stack = values
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| index + value.stack)
+                    .max()
+                    .unwrap_or(1);
+                (1 + depth, stack, matches!(node, Node::ObjectChange(..)))
+            }
         };
-        if depth > MAX_NESTING {
+        if depth > MAX_NESTING || stack > 256 {
             return Err(Error::Limit);
         }
         Ok(Self {
             ty: ty.into(),
             node,
             depth,
-            has_out,
+            stack,
+            has_side_effect,
         })
     }
 
@@ -130,6 +150,18 @@ impl Expr {
                 view.emit(code);
                 code.push(Instruction::Host(10, Some(kind)));
                 code.push(Instruction::Index(0x03, out));
+            }
+            Node::Construct(values) => {
+                for value in values {
+                    value.emit(code);
+                }
+                code.push(Instruction::Typed(0x0b, self.ty));
+            }
+            Node::ObjectChange(opcode, kind, arguments) => {
+                for argument in arguments {
+                    argument.emit(code);
+                }
+                code.push(Instruction::Host(opcode, Some(kind)));
             }
         }
     }
@@ -212,7 +244,11 @@ fn default_output(
         Type::Integer { .. } => Literal::Unsigned(0),
         Type::Bool => Literal::Bool(false),
         Type::Enum(entries) => Literal::Unsigned(entries[0].1.into()),
-        Type::Handle(_) => unreachable!("handle in Query value"),
+        Type::Reference(_) | Type::Handle(_) => {
+            return Err(Error::Source(format!(
+                "unsupported Query output type {kind}"
+            )));
+        }
     };
     fields.push(path.clone());
     code.push(Instruction::Constant(kind.into(), value));
@@ -520,7 +556,7 @@ impl Compiler<'_, '_> {
         if token.kind == Kind::Name
             && let Some(kind) = self.c_type(token.text)
         {
-            if !declaration_allowed || !is_scalar(&self.schema.types[&kind]) {
+            if !declaration_allowed {
                 return Err(self.tokens.error("unsupported local declaration"));
             }
             self.tokens.next();
@@ -535,8 +571,7 @@ impl Compiler<'_, '_> {
                 return Err(Error::Limit);
             }
             self.tokens.expect("=")?;
-            let value = self.expression(1, 0)?;
-            let value = self.convert(value, &kind)?;
+            let value = self.initializer(&kind, 0)?;
             self.tokens.expect(";")?;
             self.add(name, slot, &kind, read_only, false)?;
             self.function.locals.push(kind);
@@ -565,6 +600,42 @@ impl Compiler<'_, '_> {
         value.emit(&mut self.function.code);
         self.function.code.push(Instruction::Index(0x03, slot));
         Ok(false)
+    }
+
+    fn initializer(&mut self, kind: &str, level: usize) -> Result<Expr> {
+        if level > MAX_NESTING {
+            return Err(Error::Limit);
+        }
+        if !self.tokens.eat("{") {
+            let value = self.expression(1, 0)?;
+            return self.convert(value, kind);
+        }
+        let Type::Record { fields, .. } = &self.schema.types[kind] else {
+            return Err(self
+                .tokens
+                .error("brace initializer requires a record type"));
+        };
+        if fields.is_empty() {
+            return Err(self
+                .tokens
+                .error("empty C record initializers are unsupported"));
+        }
+        let mut values = Vec::with_capacity(fields.len());
+        for (index, (_, field)) in fields.iter().enumerate() {
+            if index != 0 {
+                self.tokens.expect(",")?;
+            }
+            let value = self.initializer(field, level + 1)?;
+            if value.has_side_effect {
+                return Err(self
+                    .tokens
+                    .error("record initializer cannot contain side effects"));
+            }
+            values.push(value);
+        }
+        self.tokens.eat(",");
+        self.tokens.expect("}")?;
+        Expr::new(kind, Node::Construct(values))
     }
 
     fn condition(&mut self) -> Result<Expr> {
@@ -686,25 +757,28 @@ impl Compiler<'_, '_> {
             }
             _ => {}
         }
+        let (prefix, opcode) = [("_count", 10), ("_update", 21), ("_destroy", 22)]
+            .into_iter()
+            .find_map(|(suffix, opcode)| name.strip_suffix(suffix).map(|prefix| (prefix, opcode)))
+            .ok_or_else(|| self.tokens.error(&format!("unsupported C call {name}")))?;
         let kind = self
             .schema
             .types
             .iter()
             .find_map(|(kind, descriptor)| {
-                if matches!(
+                (matches!(
                     descriptor,
                     Type::Record {
                         lifecycle: Some(_),
                         ..
                     }
-                ) && name == format!("{}_count", idl::c_prefix(kind))
-                {
-                    Some(kind)
-                } else {
-                    None
-                }
+                ) && prefix == idl::c_prefix(kind))
+                .then_some(kind)
             })
             .ok_or_else(|| self.tokens.error(&format!("unsupported C call {name}")))?;
+        if opcode != 10 {
+            return self.object_change(kind, opcode, input, level);
+        }
         if input.ty != VIEW || !self.entry.reads.contains(kind) {
             return Err(self
                 .tokens
@@ -726,6 +800,47 @@ impl Compiler<'_, '_> {
         Expr::new(STATUS, Node::Count(Box::new(input), kind.clone(), slot))
     }
 
+    fn object_change(
+        &mut self,
+        kind: &str,
+        opcode: u8,
+        transition: Expr,
+        level: usize,
+    ) -> Result<Expr> {
+        if self.entry.role != Role::Transition
+            || transition.ty != TRANSITION
+            || !self.entry.writes.contains(kind)
+        {
+            return Err(self
+                .tokens
+                .error("object mutation requires a Transition and a declared writes target"));
+        }
+        self.tokens.expect(",")?;
+        let target = self.expression(1, level)?;
+        if !matches!(&self.schema.types[&target.ty], Type::Reference(object) if object == kind) {
+            return Err(self
+                .tokens
+                .error("object mutation requires a reference to the declared target type"));
+        }
+        let mut arguments = vec![transition, target];
+        if opcode == 21 {
+            self.tokens.expect(",")?;
+            self.tokens.expect("&")?;
+            let name = self.tokens.identifier()?;
+            let attributes = self
+                .binding(name)
+                .ok_or_else(|| self.tokens.error("unknown attributes variable"))?;
+            if attributes.pointer || attributes.ty != kind {
+                return Err(self
+                    .tokens
+                    .error("update requires a local attributes value of the target type"));
+            }
+            arguments.push(Expr::new(kind, Node::Local(attributes.slot))?);
+        }
+        self.tokens.expect(")")?;
+        Expr::new(STATUS, Node::ObjectChange(opcode, kind.into(), arguments))
+    }
+
     fn binary(&self, operator: &str, left: Expr, right: Expr) -> Result<Expr> {
         if matches!(operator, "&&" | "||") {
             return Expr::new(
@@ -737,12 +852,12 @@ impl Compiler<'_, '_> {
                 ),
             );
         }
-        if (left.has_out && !matches!(right.node, Node::Constant(_)))
-            || (right.has_out && !matches!(left.node, Node::Constant(_)))
+        if (left.has_side_effect && !matches!(right.node, Node::Constant(_)))
+            || (right.has_side_effect && !matches!(left.node, Node::Constant(_)))
         {
             return Err(self
                 .tokens
-                .error("expression has an unsequenced output call"));
+                .error("expression has an unsequenced side effect"));
         }
         let (op, invert) = match operator {
             "+" => (0x10, false),
@@ -843,8 +958,10 @@ impl Compiler<'_, '_> {
         };
         core.map(str::to_owned).or_else(|| {
             self.schema.types.iter().find_map(|(kind, descriptor)| {
-                (matches!(descriptor, Type::Enum(_))
-                    && !kind.starts_with("::ea::")
+                (matches!(
+                    descriptor,
+                    Type::Enum(_) | Type::Record { .. } | Type::Reference(_)
+                ) && !kind.starts_with("::ea::")
                     && format!("{}_t", idl::c_prefix(kind)) == name)
                     .then(|| kind.clone())
             })
@@ -854,10 +971,6 @@ impl Compiler<'_, '_> {
 
 fn is_numeric(ty: &Type) -> bool {
     matches!(ty, Type::Integer { .. } | Type::Bool)
-}
-
-fn is_scalar(ty: &Type) -> bool {
-    is_numeric(ty) || matches!(ty, Type::Enum(_))
 }
 
 fn constant<'a>(schema: &'a Schema, name: &str) -> Option<(&'a str, Literal)> {

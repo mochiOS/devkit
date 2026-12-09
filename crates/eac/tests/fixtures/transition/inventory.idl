@@ -1,0 +1,46 @@
+#include <effect.idl>
+
+module inventory {
+    struct Details {
+        boolean active;
+        uint32 flags;
+    };
+
+    @ea::object_type
+    @ea::lifecycle(ea::EXPLICIT)
+    struct Item {
+        uint64 value;
+        Details details;
+    };
+
+    @ea::object_type
+    @ea::lifecycle(ea::EXPLICIT)
+    struct Other {
+        uint64 value;
+        Details details;
+    };
+
+    @ea::reference("::inventory::Item")
+    struct ItemRef { ea::ObjectRef value; };
+
+    @ea::reference("::inventory::Other")
+    struct OtherRef { ea::ObjectRef value; };
+
+    struct Request {
+        ItemRef target;
+        OtherRef other;
+        uint64 value;
+        uint32 flags;
+        boolean active;
+    };
+
+    interface Operations {
+        @ea::effect
+        @ea::writes("::inventory::Item")
+        ea::OperationResult revise(in Request request);
+
+        @ea::effect
+        @ea::writes("::inventory::Item")
+        ea::OperationResult retire(in Request request);
+    };
+};

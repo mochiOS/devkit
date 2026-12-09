@@ -26,6 +26,7 @@ pub(super) enum Type {
         fields: Vec<(String, String)>,
         lifecycle: Option<u8>,
     },
+    Reference(String),
     Handle(u8),
 }
 
@@ -69,6 +70,7 @@ pub(super) struct Entry {
     pub role: Role,
     pub request: Option<String>,
     pub reads: BTreeSet<String>,
+    pub writes: BTreeSet<String>,
     pub output: Option<QueryOutput>,
 }
 
@@ -178,7 +180,6 @@ impl Schema {
                 tokens.expect("{")?;
                 match declaration {
                     "struct" => {
-                        let lifecycle = lifecycle(tokens, attrs)?;
                         let mut fields = Vec::new();
                         let mut names = BTreeSet::new();
                         while !tokens.at("}") {
@@ -192,7 +193,8 @@ impl Schema {
                             tokens.expect(";")?;
                             fields.push((field.into(), kind));
                         }
-                        self.add_type(tokens, name, Type::Record { fields, lifecycle })?;
+                        let kind = structure(tokens, attrs, fields)?;
+                        self.add_type(tokens, name, kind)?;
                     }
                     "enum" => {
                         no_annotations(tokens, &attrs)?;
@@ -393,10 +395,8 @@ impl Schema {
                     "type {name} belongs to an imported namespace"
                 )));
             }
-            if let Type::Record { fields, .. } = kind {
-                for (_, field_type) in fields {
-                    pending.insert(resolve(&names, name, field_type)?);
-                }
+            for dependency in kind.dependencies() {
+                pending.insert(resolve(&names, name, dependency)?);
             }
         }
         for (name, operation) in &self.operations {
@@ -424,9 +424,7 @@ impl Schema {
                 continue;
             }
             let kind = imported_type(&name, imports.descriptor(&name, module)?)?;
-            if let Type::Record { fields, .. } = &kind {
-                pending.extend(fields.iter().map(|(_, member)| member.clone()));
-            }
+            pending.extend(kind.dependencies().cloned());
             self.types.insert(name, kind);
         }
         Ok(())
@@ -439,15 +437,32 @@ impl Schema {
             if !c_names.insert(c_prefix(name).to_ascii_lowercase()) {
                 return Err(Error::Source(format!("C binding name collides for {name}")));
             }
-            if let Type::Record { fields, .. } = kind {
-                for (_, field_type) in fields {
-                    *field_type = resolve(&names, name, field_type)?;
+            match kind {
+                Type::Record { fields, .. } => {
+                    for (_, field_type) in fields {
+                        *field_type = resolve(&names, name, field_type)?;
+                    }
                 }
+                Type::Reference(target) => *target = resolve(&names, name, target)?,
+                _ => {}
             }
         }
         let mut sizes = BTreeMap::new();
         for (name, kind) in &self.types {
-            if matches!(kind, Type::Record { .. }) {
+            if let Type::Reference(target) = kind
+                && !matches!(
+                    self.types[target],
+                    Type::Record {
+                        lifecycle: Some(_),
+                        ..
+                    }
+                )
+            {
+                return Err(Error::Source(format!(
+                    "typed reference {name} must target a protected object"
+                )));
+            }
+            if !matches!(kind, Type::Handle(_)) {
                 self.value_bound(name, &mut sizes, &mut BTreeSet::new(), 0)?;
             }
         }
@@ -496,6 +511,11 @@ impl Schema {
                 ) {
                     return Err(Error::Source(format!(
                         "{name} requires a plain Query value type"
+                    )));
+                }
+                if sizes[&query.value].references {
+                    return Err(Error::Source(format!(
+                        "{name}: reference values in Query output are unsupported"
                     )));
                 }
                 generated.push((
@@ -551,28 +571,29 @@ impl Schema {
     fn value_bound(
         &self,
         name: &str,
-        sizes: &mut BTreeMap<String, (usize, usize)>,
+        sizes: &mut BTreeMap<String, ValueLayout>,
         open: &mut BTreeSet<String>,
         depth: usize,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<ValueLayout> {
         if depth >= 24 {
             return Err(Error::Limit);
         }
-        if let Some(&(size, nesting)) = sizes.get(name) {
-            if depth + nesting > 24 {
+        if let Some(&layout) = sizes.get(name) {
+            if depth + layout.depth > 24 {
                 return Err(Error::Limit);
             }
-            return Ok((size, nesting));
+            return Ok(layout);
         }
         if !open.insert(name.to_owned()) {
             return Err(Error::Source(format!("recursive value type {name}")));
         }
-        let (size, nesting) = match &self.types[name] {
-            Type::Integer { bits, .. } => (usize::from(*bits) / 8 + 1, 1),
-            Type::Bool => (1, 1),
-            Type::Enum(_) => (5, 1),
-            Type::Record { fields, .. } => {
-                let (mut size, mut nesting) = (9, 1);
+        let (bytes, depth_needed, references) = match &self.types[name] {
+            Type::Integer { bits, .. } => (usize::from(*bits) / 8 + 1, 1, false),
+            Type::Bool => (1, 1, false),
+            Type::Enum(_) => (5, 1, false),
+            Type::Reference(_) => (19, 2, true),
+            Type::Record { fields, lifecycle } => {
+                let (mut bytes, mut depth_needed, mut references) = (9, 1, false);
                 for (_, kind) in fields {
                     if matches!(
                         self.types[kind],
@@ -585,15 +606,20 @@ impl Schema {
                             "protected object {kind} cannot be embedded by value"
                         )));
                     }
-                    let (field_size, field_nesting) =
-                        self.value_bound(kind, sizes, open, depth + 1)?;
-                    size += field_size;
-                    nesting = nesting.max(1 + field_nesting);
-                    if size > 65536 {
+                    let field = self.value_bound(kind, sizes, open, depth + 1)?;
+                    bytes += field.bytes;
+                    depth_needed = depth_needed.max(1 + field.depth);
+                    references |= field.references;
+                    if bytes > 65536 {
                         return Err(Error::Limit);
                     }
                 }
-                (size, nesting)
+                if lifecycle.is_some() && references {
+                    return Err(Error::Source(format!(
+                        "{name}: protected attributes cannot contain references without reference_field support"
+                    )));
+                }
+                (bytes, depth_needed, references)
             }
             Type::Handle(_) => {
                 return Err(Error::Source(format!(
@@ -601,9 +627,17 @@ impl Schema {
                 )));
             }
         };
+        if depth + depth_needed > 24 {
+            return Err(Error::Limit);
+        }
         open.remove(name);
-        sizes.insert(name.to_owned(), (size, nesting));
-        Ok((size, nesting))
+        let layout = ValueLayout {
+            bytes,
+            depth: depth_needed,
+            references,
+        };
+        sizes.insert(name.to_owned(), layout);
+        Ok(layout)
     }
 
     pub fn entries(&self) -> Result<BTreeMap<String, Entry>> {
@@ -637,6 +671,11 @@ impl Schema {
                         role,
                         request: Some(operation.request.clone()),
                         reads: operation.reads.clone(),
+                        writes: if role == Role::Transition {
+                            operation.writes.clone()
+                        } else {
+                            BTreeSet::new()
+                        },
                         output,
                     },
                 )?;
@@ -663,12 +702,53 @@ impl Schema {
                     role: policy.role,
                     request,
                     reads: policy.reads.clone(),
+                    writes: BTreeSet::new(),
                     output: None,
                 },
             )?;
         }
         Ok(entries)
     }
+}
+
+#[derive(Clone, Copy)]
+struct ValueLayout {
+    bytes: usize,
+    depth: usize,
+    references: bool,
+}
+
+impl Type {
+    fn dependencies(&self) -> impl Iterator<Item = &String> {
+        let (fields, target) = match self {
+            Self::Record { fields, .. } => (fields.as_slice(), None),
+            Self::Reference(target) => (&[][..], Some(target)),
+            _ => (&[][..], None),
+        };
+        fields.iter().map(|(_, kind)| kind).chain(target)
+    }
+}
+
+fn structure(
+    tokens: &Tokens<'_>,
+    attrs: Vec<Annotation>,
+    fields: Vec<(String, String)>,
+) -> Result<Type> {
+    if let [(annotation, args)] = attrs.as_slice()
+        && annotation == "reference"
+    {
+        let target = arg(tokens, args, "target", Kind::String)?;
+        if !valid_qualified(target) {
+            return Err(tokens.error("reference target must be fully qualified"));
+        }
+        if !matches!(fields.as_slice(), [(name, kind)] if name == "value" && core_spelling(kind, "ObjectRef"))
+        {
+            return Err(tokens.error("typed reference requires one ea::ObjectRef value field"));
+        }
+        return Ok(Type::Reference(target.into()));
+    }
+    let lifecycle = lifecycle(tokens, attrs)?;
+    Ok(Type::Record { fields, lifecycle })
 }
 
 fn imported_type(name: &str, descriptor: Array<'_>) -> Result<Type> {
@@ -697,6 +777,15 @@ fn imported_type(name: &str, descriptor: Array<'_>) -> Result<Type> {
                 })
                 .collect::<Result<_>>()?;
             Ok(Type::Enum(entries))
+        }
+        5 => {
+            let [_, target, kind] = descriptor.fields()?;
+            if kind.uint()? != 0 {
+                return Err(Error::Source(format!(
+                    "only imported object references are supported in {name}"
+                )));
+            }
+            Ok(Type::Reference(target.text()?.to_owned()))
         }
         3 | 6 => {
             let (fields, lifecycle) = if tag == 3 {
@@ -778,7 +867,7 @@ pub(super) fn c_type(schema: &Schema, name: &str) -> String {
             MODE => "ea_request_mode_t".into(),
             _ => format!("{}_t", c_prefix(name)),
         },
-        Type::Record { .. } => format!("{}_t", c_prefix(name)),
+        Type::Record { .. } | Type::Reference(_) => format!("{}_t", c_prefix(name)),
         Type::Handle(_) => unreachable!("handle has no Query output type"),
     }
 }

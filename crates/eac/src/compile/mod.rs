@@ -181,6 +181,12 @@ fn encode_module(
                     out.array(0);
                 }
             }
+            Type::Reference(target) => {
+                out.array(3);
+                out.uint(5);
+                out.text(target);
+                out.uint(0);
+            }
             Type::Handle(kind) => {
                 out.array(3);
                 out.uint(10);
