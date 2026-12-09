@@ -560,12 +560,12 @@ impl Schema {
             self.types.insert(name.clone(), kind);
             self.value_bound(&name, &mut sizes, &mut BTreeSet::new(), 0)?;
         }
-        if self.policies.is_empty() && self.operations.is_empty() {
-            return Err(Error::Source(
-                "the selected module has no policy or Effect".into(),
-            ));
-        }
         Ok(())
+    }
+
+    pub(super) fn maximum_value_size(&self, name: &str) -> Result<usize> {
+        self.value_bound(name, &mut BTreeMap::new(), &mut BTreeSet::new(), 0)
+            .map(|layout| layout.bytes)
     }
 
     fn value_bound(

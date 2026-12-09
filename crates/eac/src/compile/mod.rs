@@ -1,3 +1,5 @@
+mod bind;
+mod bind_rust;
 mod idl;
 mod policy;
 mod syntax;
@@ -7,6 +9,9 @@ use idl::{Role, Schema, Type, role_name};
 use policy::{Function, Instruction, Literal};
 use std::collections::BTreeMap;
 use syntax::{Tokens, valid_qualified};
+
+pub use bind::bind_c;
+pub use bind_rust::bind_rust;
 
 pub struct Source<'a> {
     pub name: &'a str,
@@ -59,22 +64,13 @@ pub fn compile_with_imports(
     if size.is_none_or(|size| size > 4 * 1024 * 1024) || idl.len() + sources.len() > 64 {
         return Err(Error::Limit);
     }
-    let mut schema = Schema::new();
-    for source in idl {
-        schema.parse(
-            Tokens::new(
-                source.name,
-                source.text,
-                &["\"effect.idl\"", "<effect.idl>"],
-            )?,
-            module,
-        )?;
-    }
     let imports = Imports::read(artifacts)?;
-    if !artifacts.is_empty() {
-        schema.link_imports(module, &imports)?;
+    let schema = read_schema(module, idl, &imports)?;
+    if schema.policies.is_empty() && schema.operations.is_empty() {
+        return Err(Error::Source(
+            "the selected module has no policy or Effect".into(),
+        ));
     }
-    schema.resolve()?;
     let entries = schema.entries()?;
     if entries.len() > 4096 {
         return Err(Error::Limit);
@@ -104,6 +100,25 @@ pub fn compile_with_imports(
         imports.check_subject(&Envelope::parse(&artifact)?)?;
     }
     Ok(artifact)
+}
+
+fn read_schema(module: &str, sources: &[Source<'_>], imports: &Imports<'_>) -> Result<Schema> {
+    let mut schema = Schema::new();
+    for source in sources {
+        schema.parse(
+            Tokens::new(
+                source.name,
+                source.text,
+                &["\"effect.idl\"", "<effect.idl>"],
+            )?,
+            module,
+        )?;
+    }
+    if imports.pins().len() != 0 {
+        schema.link_imports(module, imports)?;
+    }
+    schema.resolve()?;
+    Ok(schema)
 }
 
 fn encode_module(

@@ -148,9 +148,24 @@ impl<'a> Imports<'a> {
     }
 
     pub(crate) fn check_subject(&self, envelope: &Envelope<'_>) -> Result<()> {
-        let subject = Module::read(envelope)?;
+        self.check_graph(&Module::read(envelope)?)
+    }
+
+    pub(crate) fn check_inputs(&self, subject: &str) -> Result<()> {
+        self.check_graph(&Module {
+            name: subject,
+            pin: Pin {
+                version: [0; 3],
+                hash: [0; 32],
+            },
+            imports: self.pins().collect(),
+            types: BTreeMap::new(),
+        })
+    }
+
+    fn check_graph(&self, subject: &Module<'_>) -> Result<()> {
         self.require_distinct_subject(subject.name)?;
-        let mut pending = vec![&subject];
+        let mut pending = vec![subject];
         let mut seen = BTreeSet::new();
         let mut core = BTreeMap::new();
         while let Some(module) = pending.pop() {

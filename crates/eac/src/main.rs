@@ -41,6 +41,9 @@ fn main() -> ExitCode {
             eprintln!(
                 "       eac compile --module NAME --version X.Y.Z --idl FILE --source FILE [--import EAM] --output FILE"
             );
+            eprintln!(
+                "       eac bind --idl FILE --lang c|rust --out-dir DIR [--module NAME] [--import EAM]"
+            );
             eprintln!("       eac sign --input FILE --key SEED --output FILE");
             eprintln!("       eac verify --input FILE --public-key KEY [--import EAM]");
             ExitCode::from(2)
@@ -54,6 +57,7 @@ fn main() -> ExitCode {
 
 fn run(args: &[OsString]) -> Result<(), CliError> {
     match args {
+        [command, options @ ..] if command == "bind" => bind(options)?,
         [command, options @ ..] if command == "compile" || command == "check" => {
             compile(options, command == "compile")?;
         }
@@ -105,6 +109,48 @@ fn run(args: &[OsString]) -> Result<(), CliError> {
         }
         _ => return Err(CliError::Usage),
     }
+    Ok(())
+}
+
+fn bind(args: &[OsString]) -> Result<(), CliError> {
+    let mut pairs = args.chunks_exact(2);
+    if !pairs.remainder().is_empty() {
+        return Err(CliError::Usage);
+    }
+    let (mut module, mut language, mut out_dir) = (None, None, None);
+    let mut idl = Vec::new();
+    let mut imports = Vec::new();
+    for pair in &mut pairs {
+        let [flag, value] = pair else { unreachable!() };
+        match flag.to_str() {
+            Some("--module") if module.is_none() => {
+                module = Some(value.to_str().ok_or(CliError::Usage)?)
+            }
+            Some("--lang") if language.is_none() => language = value.to_str(),
+            Some("--out-dir") if out_dir.is_none() => out_dir = Some(PathBuf::from(value)),
+            Some("--idl") => idl.push(PathBuf::from(value)),
+            Some("--import") => imports.push(PathBuf::from(value)),
+            _ => return Err(CliError::Usage),
+        }
+    }
+    let dir = out_dir.ok_or(CliError::Usage)?;
+    if !matches!(language, Some("c" | "rust")) || idl.is_empty() {
+        return Err(CliError::Usage);
+    }
+    if idl.len() > 64 {
+        return Err(Error::Limit.into());
+    }
+    let idl = read_sources(&idl, &mut (4 * 1024 * 1024))?;
+    let imports = read_imports(&imports)?;
+    let sources = source_refs(&idl);
+    let artifacts = import_refs(&imports);
+    let (name, binding) = if language == Some("c") {
+        ("effect.h", eac::bind_c(module, &sources, &artifacts)?)
+    } else {
+        ("effect.rs", eac::bind_rust(module, &sources, &artifacts)?)
+    };
+    fs::create_dir_all(&dir)?;
+    write_new(&dir.join(name), binding.as_bytes())?;
     Ok(())
 }
 

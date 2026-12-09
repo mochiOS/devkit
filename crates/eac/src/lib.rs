@@ -1,6 +1,6 @@
 mod cbor;
 mod compile;
-pub use compile::{Source, compile, compile_with_imports};
+pub use compile::{Source, bind_c, bind_rust, compile, compile_with_imports};
 mod linkage;
 mod payload;
 
