@@ -81,7 +81,7 @@
     {
       "name": "libzstd1",
       "version": "1.5.5+dfsg2-2build1.1",
-      "url": "https://archive.ubuntu.com/ubuntu/pool/main/libz/libzstd/libzstd1_1.5.5+dfsg2-2build1.1_amd64.deb",
+      "url": "https://launchpadlibrarian.net/742985782/libzstd1_1.5.5+dfsg2-2build1.1_amd64.deb",
       "sha256": "dfcf25061e07aad7efd3f4f880ba5ad4d4d09ebe7fc8cc77ab6b8a161d6d4727"
     },
     {
