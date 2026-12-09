@@ -3,7 +3,7 @@ mod policy;
 mod syntax;
 
 use crate::{Error, Result, cbor::Encoder, encode_unsigned};
-use idl::{POLICY, Role, Schema, Type, role_name};
+use idl::{Role, Schema, Type, role_name};
 use policy::{Function, Instruction, Literal};
 use std::collections::BTreeMap;
 use syntax::{Tokens, valid_qualified};
@@ -164,7 +164,7 @@ fn encode_module(
                 out.uint(types[kind.as_str()]);
             }
         }
-        out.uint(types[POLICY]);
+        out.uint(types[function.result.as_str()]);
         out.array(function.code.len());
         for item in &function.code {
             match item {
@@ -182,9 +182,9 @@ fn encode_module(
                     out.uint(*op);
                     out.uint(types[kind.as_str()]);
                 }
-                Instruction::Field(kind, field) => {
+                Instruction::Field(op, kind, field) => {
                     out.array(3);
-                    out.uint(0x09);
+                    out.uint(*op);
                     out.uint(types[kind.as_str()]);
                     out.uint(*field);
                 }
@@ -216,12 +216,17 @@ fn encode_module(
         out.array(12);
         out.text(name);
         out.uint(1); // Initial public contract version.
-        out.uint(0); // Effect.
+        out.uint(u8::from(operation.query.is_some()));
         out.uint(types[operation.request.as_str()]);
-        out.nil();
+        if let Some(query) = &operation.query {
+            out.uint(types[query.value.as_str()]);
+        } else {
+            out.nil();
+        }
         out.uint(operation.modes);
         out.uint(function_ids[role_name(name, "authorize").as_str()]);
-        out.uint(function_ids[role_name(name, "transition").as_str()]);
+        let (action, _) = operation.action();
+        out.uint(function_ids[role_name(name, action).as_str()]);
         for list in [&operation.reads, &operation.writes] {
             out.array(list.len());
             for name in list {
@@ -230,8 +235,13 @@ fn encode_module(
         }
         out.nil();
         out.array(2);
-        out.uint(0);
-        out.uint(0);
+        for value in operation
+            .query
+            .as_ref()
+            .map_or([0, 0], |query| query.budget)
+        {
+            out.uint(value);
+        }
     }
     let constraints = schema
         .policies

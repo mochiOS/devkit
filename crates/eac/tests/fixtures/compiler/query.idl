@@ -1,0 +1,35 @@
+#include <effect.idl>
+
+module measurement {
+    @ea::object_type
+    @ea::lifecycle(ea::EXPLICIT)
+    struct Sample {
+        uint64 value;
+    };
+
+    struct Reading {
+        uint64 amount;
+        boolean high;
+    };
+
+    struct Report {
+        Reading reading;
+        boolean accepted;
+    };
+
+    struct Request {
+        uint64 threshold;
+        boolean enabled;
+    };
+
+    interface Queries {
+        @ea::query
+        @ea::return_budget(deliveries = 1, bytes = 32)
+        @ea::reads("::measurement::Sample")
+        Report report(in Request request);
+
+        @ea::query
+        @ea::return_budget(bytes = 9, deliveries = 2)
+        uint64 threshold(in Request request);
+    };
+};

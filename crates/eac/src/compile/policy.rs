@@ -17,7 +17,7 @@ pub(super) enum Instruction {
     Simple(u8),
     Index(u8, usize),
     Typed(u8, String),
-    Field(String, usize),
+    Field(u8, String, usize),
     Constant(String, Literal),
     Host(u8, Option<String>),
 }
@@ -25,6 +25,7 @@ pub(super) enum Instruction {
 pub(super) struct Function {
     pub params: Vec<String>,
     pub locals: Vec<String>,
+    pub result: String,
     pub code: Vec<Instruction>,
 }
 
@@ -84,7 +85,7 @@ impl Expr {
             Node::Field(base, field) => {
                 let kind = base.ty.clone();
                 base.emit(code);
-                code.push(Instruction::Field(kind, field));
+                code.push(Instruction::Field(0x09, kind, field));
             }
             Node::Unary(op, inner) => {
                 inner.emit(code);
@@ -154,9 +155,11 @@ pub(super) fn parse(
             schema,
             entry,
             variables: Vec::new(),
+            output: None,
             function: Function {
                 params: Vec::new(),
                 locals: Vec::new(),
+                result: POLICY.into(),
                 code: Vec::new(),
             },
         };
@@ -170,7 +173,50 @@ struct Compiler<'a, 's> {
     schema: &'a Schema,
     entry: &'a Entry,
     variables: Vec<(String, Binding)>,
+    output: Option<Output>,
     function: Function,
+}
+
+struct Output {
+    name: String,
+    kind: String,
+    slot: usize,
+    fields: Vec<Vec<usize>>,
+    assigned: Vec<bool>,
+}
+
+fn default_output(
+    schema: &Schema,
+    kind: &str,
+    mut stack: usize,
+    path: &mut Vec<usize>,
+    fields: &mut Vec<Vec<usize>>,
+    code: &mut Vec<Instruction>,
+) -> Result<()> {
+    if stack >= 256 {
+        return Err(Error::Limit);
+    }
+    let value = match &schema.types[kind] {
+        Type::Record {
+            fields: members, ..
+        } => {
+            for (index, (_, member)) in members.iter().enumerate() {
+                path.push(index);
+                default_output(schema, member, stack, path, fields, code)?;
+                path.pop();
+                stack += 1;
+            }
+            code.push(Instruction::Typed(0x0b, kind.into()));
+            return Ok(());
+        }
+        Type::Integer { .. } => Literal::Unsigned(0),
+        Type::Bool => Literal::Bool(false),
+        Type::Enum(entries) => Literal::Unsigned(entries[0].1.into()),
+        Type::Handle(_) => unreachable!("handle in Query value"),
+    };
+    fields.push(path.clone());
+    code.push(Instruction::Constant(kind.into(), value));
+    Ok(())
 }
 
 impl Compiler<'_, '_> {
@@ -188,6 +234,34 @@ impl Compiler<'_, '_> {
         if self.entry.role == Role::Transition {
             self.tokens.expect(",")?;
             self.parameter("ea_transition_t", TRANSITION, false)?;
+        }
+        if let Some(output) = &self.entry.output {
+            self.tokens.expect(",")?;
+            self.tokens
+                .expect(&idl::c_type(self.schema, &output.value))?;
+            self.tokens.expect("*")?;
+            let name = self.tokens.identifier()?;
+            self.validate_name(name)?;
+            let slot = self.function.params.len();
+            let mut fields = Vec::new();
+            default_output(
+                self.schema,
+                &output.value,
+                0,
+                &mut Vec::new(),
+                &mut fields,
+                &mut self.function.code,
+            )?;
+            self.function.code.push(Instruction::Index(0x03, slot));
+            self.function.locals.push(output.value.clone());
+            self.function.result = output.result.clone();
+            self.output = Some(Output {
+                name: name.into(),
+                kind: output.value.clone(),
+                slot,
+                assigned: vec![false; fields.len()],
+                fields,
+            });
         }
         self.tokens.expect(")")?;
         if !self.block(0)? {
@@ -223,16 +297,7 @@ impl Compiler<'_, '_> {
         read_only: bool,
         pointer: bool,
     ) -> Result<()> {
-        if name.starts_with("ea_")
-            || self.binding(name).is_some()
-            || constant(self.schema, name).is_some()
-            || self.c_type(name).is_some()
-            || reserved_c_name(name)
-        {
-            return Err(self
-                .tokens
-                .error("reserved, duplicate, or shadowed C variable name"));
-        }
+        self.validate_name(name)?;
         self.variables.push((
             name.into(),
             Binding {
@@ -242,6 +307,96 @@ impl Compiler<'_, '_> {
                 pointer,
             },
         ));
+        Ok(())
+    }
+
+    fn validate_name(&self, name: &str) -> Result<()> {
+        if name.starts_with("ea_")
+            || self.binding(name).is_some()
+            || self
+                .output
+                .as_ref()
+                .is_some_and(|output| output.name == name)
+            || constant(self.schema, name).is_some()
+            || self.c_type(name).is_some()
+            || reserved_c_name(name)
+        {
+            return Err(self
+                .tokens
+                .error("reserved, duplicate, or shadowed C variable name"));
+        }
+        Ok(())
+    }
+
+    fn assigned(&self) -> Vec<bool> {
+        self.output
+            .as_ref()
+            .map(|output| output.assigned.clone())
+            .unwrap_or_default()
+    }
+
+    fn restore_assigned(&mut self, assigned: Vec<bool>) {
+        if let Some(output) = &mut self.output {
+            output.assigned = assigned;
+        }
+    }
+
+    fn query_assignment(&mut self) -> Result<()> {
+        let output = self.output.as_ref().expect("Query output");
+        let (slot, mut kind) = (output.slot, output.kind.clone());
+        let mut members = Vec::new();
+        if self.tokens.eat("*") {
+            self.tokens.expect(&output.name)?;
+        } else {
+            self.tokens.expect(&output.name)?;
+            self.tokens.expect("->")?;
+            loop {
+                let field = self.tokens.identifier()?;
+                let Type::Record { fields, .. } = &self.schema.types[&kind] else {
+                    return Err(self.tokens.error("Query output member requires a record"));
+                };
+                let (index, (_, member)) = fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (name, _))| name == field)
+                    .ok_or_else(|| {
+                        self.tokens
+                            .error(&format!("unknown Query output field {field}"))
+                    })?;
+                members.push((kind, index));
+                kind = member.clone();
+                if !self.tokens.eat(".") {
+                    break;
+                }
+            }
+        }
+        self.tokens.expect("=")?;
+        let value = self.expression(1, 0)?;
+        let value = self.convert(value, &kind)?;
+        self.tokens.expect(";")?;
+
+        if !members.is_empty() {
+            self.function.code.push(Instruction::Index(0x02, slot));
+            for (parent, index) in &members[..members.len() - 1] {
+                self.function.code.push(Instruction::Simple(0x08));
+                self.function
+                    .code
+                    .push(Instruction::Field(0x09, parent.clone(), *index));
+            }
+        }
+        value.emit(&mut self.function.code);
+        let path: Vec<_> = members.iter().map(|(_, index)| *index).collect();
+        for (parent, index) in members.into_iter().rev() {
+            self.function
+                .code
+                .push(Instruction::Field(0x0a, parent, index));
+        }
+        self.function.code.push(Instruction::Index(0x03, slot));
+
+        let output = self.output.as_mut().expect("Query output");
+        for (leaf, assigned) in output.fields.iter().zip(&mut output.assigned) {
+            *assigned |= leaf.starts_with(&path);
+        }
         Ok(())
     }
 
@@ -285,7 +440,24 @@ impl Compiler<'_, '_> {
             if value.ty != POLICY {
                 return Err(self.tokens.error("policy must return an EA_POLICY_* value"));
             }
+            if let Some(output) = &self.output {
+                let explicit_failure =
+                    matches!(value.node, Node::Constant(Literal::Unsigned(status)) if status != 0);
+                if !explicit_failure && output.assigned.contains(&false) {
+                    return Err(self
+                        .tokens
+                        .error("Query output must be initialized before a successful return"));
+                }
+            }
             value.emit(&mut self.function.code);
+            if let Some(output) = &self.output {
+                self.function
+                    .code
+                    .push(Instruction::Index(0x02, output.slot));
+                self.function
+                    .code
+                    .push(Instruction::Typed(0x0b, self.function.result.clone()));
+            }
             self.function.code.push(Instruction::Simple(0x33));
             return Ok(true);
         }
@@ -293,17 +465,32 @@ impl Compiler<'_, '_> {
             let condition = self.condition()?;
             condition.emit(&mut self.function.code);
             let otherwise = jump(&mut self.function.code, 0x31);
+            let incoming = self.assigned();
             let then_returns = self.statement(level + 1, false)?;
             if self.tokens.eat("else") {
                 let end = (!then_returns).then(|| jump(&mut self.function.code, 0x30));
                 patch(&mut self.function.code, otherwise);
+                let then_assigned = self.assigned();
+                self.restore_assigned(incoming);
                 let else_returns = self.statement(level + 1, false)?;
+                if !then_returns {
+                    if else_returns {
+                        self.restore_assigned(then_assigned);
+                    } else if let Some(output) = &mut self.output {
+                        for (after_else, after_then) in
+                            output.assigned.iter_mut().zip(then_assigned)
+                        {
+                            *after_else &= after_then;
+                        }
+                    }
+                }
                 if let Some(end) = end {
                     patch(&mut self.function.code, end);
                 }
                 return Ok(then_returns && else_returns);
             }
             patch(&mut self.function.code, otherwise);
+            self.restore_assigned(incoming);
             return Ok(false);
         }
         if self.tokens.eat("while") {
@@ -311,13 +498,23 @@ impl Compiler<'_, '_> {
             let condition = self.condition()?;
             condition.emit(&mut self.function.code);
             let end = jump(&mut self.function.code, 0x31);
+            let incoming = self.assigned();
             if !self.statement(level + 1, false)? {
                 self.function.code.push(Instruction::Index(0x30, start));
             }
             patch(&mut self.function.code, end);
+            self.restore_assigned(incoming);
             return Ok(false);
         }
 
+        if self
+            .output
+            .as_ref()
+            .is_some_and(|output| self.tokens.at("*") || self.tokens.at(&output.name))
+        {
+            self.query_assignment()?;
+            return Ok(false);
+        }
         let read_only = self.tokens.eat("const");
         let token = self.tokens.peek();
         if token.kind == Kind::Name

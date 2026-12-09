@@ -33,6 +33,7 @@ pub(super) enum Type {
 pub(super) enum Role {
     Authorize,
     Transition,
+    Query,
     ResourceConstraint,
     OperationConstraint,
     Invariant,
@@ -50,6 +51,12 @@ pub(super) struct Operation {
     pub reads: BTreeSet<String>,
     pub writes: BTreeSet<String>,
     pub modes: u8,
+    pub query: Option<Query>,
+}
+
+pub(super) struct Query {
+    pub value: String,
+    pub budget: [u64; 2],
 }
 
 pub(super) struct Policy {
@@ -62,6 +69,12 @@ pub(super) struct Entry {
     pub role: Role,
     pub request: Option<String>,
     pub reads: BTreeSet<String>,
+    pub output: Option<QueryOutput>,
+}
+
+pub(super) struct QueryOutput {
+    pub value: String,
+    pub result: String,
 }
 
 type Annotation = (String, Vec<Argument>);
@@ -249,6 +262,7 @@ impl Schema {
         let mut reads = BTreeSet::new();
         let mut writes = BTreeSet::new();
         let mut modes = None;
+        let mut budget = None;
         let mut role = None;
         for (annotation, args) in attrs {
             match annotation.as_str() {
@@ -263,7 +277,8 @@ impl Schema {
                             as u8,
                     );
                 }
-                "effect" | "invariant" if args.is_empty() && role.is_none() => {
+                "return_budget" if budget.is_none() => budget = Some(return_budget(tokens, &args)?),
+                "effect" | "query" | "invariant" if args.is_empty() && role.is_none() => {
                     role = Some((annotation, None));
                 }
                 "resource_constraint" | "operation_constraint" if role.is_none() => {
@@ -279,10 +294,23 @@ impl Schema {
             }
         }
         let (role, target) = role.ok_or_else(|| tokens.error("missing EA operation role"))?;
-        if role == "effect" {
-            if !core_spelling(&return_type, "OperationResult") {
-                return Err(tokens.error("Effect must return ea::OperationResult"));
-            }
+        if matches!(role.as_str(), "effect" | "query") {
+            let query = if role == "query" {
+                if !writes.is_empty() {
+                    return Err(tokens.error("Query cannot declare writes"));
+                }
+                let budget = budget
+                    .ok_or_else(|| tokens.error("Query requires a positive return budget"))?;
+                Some(Query {
+                    value: return_type,
+                    budget,
+                })
+            } else {
+                if !core_spelling(&return_type, "OperationResult") || budget.is_some() {
+                    return Err(tokens.error("Effect without a value must return ea::OperationResult and omit return_budget"));
+                }
+                None
+            };
             if arg_types
                 .first()
                 .is_some_and(|name| core_spelling(name, "RequestKey"))
@@ -303,7 +331,7 @@ impl Schema {
                     empty
                 }
                 [request] => request.clone(),
-                _ => return Err(tokens.error("Effect has more than one request argument")),
+                _ => return Err(tokens.error("operation has more than one request argument")),
             };
             self.operations.insert(
                 name,
@@ -312,6 +340,7 @@ impl Schema {
                     reads,
                     writes,
                     modes: modes.unwrap_or(1),
+                    query,
                 },
             );
         } else {
@@ -319,6 +348,7 @@ impl Schema {
                 || !arg_types.is_empty()
                 || !writes.is_empty()
                 || modes.is_some()
+                || budget.is_some()
             {
                 return Err(
                     tokens.error("invalid annotation or signature for a policy declaration")
@@ -378,6 +408,7 @@ impl Schema {
             }
             Ok(())
         };
+        let mut generated = Vec::new();
         for (name, operation) in &mut self.operations {
             operation.request = resolve(&names, name, &operation.request)?;
             if !matches!(
@@ -393,6 +424,31 @@ impl Schema {
             }
             access(&operation.reads, false)?;
             access(&operation.writes, true)?;
+            if let Some(query) = &mut operation.query {
+                query.value = resolve(&names, name, &query.value)?;
+                if matches!(
+                    self.types[&query.value],
+                    Type::Handle(_)
+                        | Type::Record {
+                            lifecycle: Some(_),
+                            ..
+                        }
+                ) {
+                    return Err(Error::Source(format!(
+                        "{name} requires a plain Query value type"
+                    )));
+                }
+                generated.push((
+                    query_result(name),
+                    Type::Record {
+                        fields: vec![
+                            ("policy".into(), POLICY.into()),
+                            ("value".into(), query.value.clone()),
+                        ],
+                        lifecycle: None,
+                    },
+                ));
+            }
         }
         for (name, policy) in &self.policies {
             access(&policy.reads, false)?;
@@ -414,6 +470,15 @@ impl Schema {
                     )));
                 }
             }
+        }
+        for (name, kind) in generated {
+            if !valid_qualified(&name) || !c_names.insert(c_prefix(&name).to_ascii_lowercase()) {
+                return Err(Error::Source(format!(
+                    "generated Query result type collides or is too long: {name}"
+                )));
+            }
+            self.types.insert(name.clone(), kind);
+            self.value_bound(&name, &mut sizes, &mut BTreeSet::new(), 0)?;
         }
         if self.policies.is_empty() && self.operations.is_empty() {
             return Err(Error::Source(
@@ -495,10 +560,16 @@ impl Schema {
             Ok(())
         };
         for (name, operation) in &self.operations {
-            for (suffix, role) in [
-                ("authorize", Role::Authorize),
-                ("transition", Role::Transition),
-            ] {
+            let (action, kind) = operation.action();
+            for (suffix, role) in [("authorize", Role::Authorize), (action, kind)] {
+                let output = operation
+                    .query
+                    .as_ref()
+                    .filter(|_| role == Role::Query)
+                    .map(|query| QueryOutput {
+                        value: query.value.clone(),
+                        result: query_result(name),
+                    });
                 add(
                     name,
                     suffix,
@@ -506,6 +577,7 @@ impl Schema {
                         role,
                         request: Some(operation.request.clone()),
                         reads: operation.reads.clone(),
+                        output,
                     },
                 )?;
             }
@@ -531,10 +603,61 @@ impl Schema {
                     role: policy.role,
                     request,
                     reads: policy.reads.clone(),
+                    output: None,
                 },
             )?;
         }
         Ok(entries)
+    }
+}
+
+impl Operation {
+    pub fn action(&self) -> (&'static str, Role) {
+        if self.query.is_some() {
+            ("query", Role::Query)
+        } else {
+            ("transition", Role::Transition)
+        }
+    }
+}
+
+fn query_result(operation: &str) -> String {
+    format!("{operation}::Result")
+}
+
+fn return_budget(tokens: &Tokens<'_>, args: &[Argument]) -> Result<[u64; 2]> {
+    let mut budget = [0; 2];
+    for arg in args {
+        let index = match arg.key.as_deref() {
+            Some("deliveries") => 0,
+            Some("bytes") => 1,
+            _ => return Err(tokens.error("return_budget requires named deliveries and bytes")),
+        };
+        if arg.kind != Kind::Number || budget[index] != 0 {
+            return Err(tokens.error("invalid or duplicate return_budget argument"));
+        }
+        budget[index] = integer(&arg.value)
+            .filter(|value| *value > 0)
+            .ok_or_else(|| tokens.error("return_budget arguments must be positive u64 integers"))?;
+    }
+    if budget.contains(&0) {
+        return Err(tokens.error("return_budget requires deliveries and bytes"));
+    }
+    Ok(budget)
+}
+
+pub(super) fn c_type(schema: &Schema, name: &str) -> String {
+    match &schema.types[name] {
+        Type::Integer { bits, signed } => format!("{}int{bits}_t", if *signed { "" } else { "u" }),
+        Type::Bool => "bool".into(),
+        Type::Enum(_) => match name {
+            POLICY => "ea_policy_result_t".into(),
+            STATUS => "ea_api_status_t".into(),
+            MODE => "ea_request_mode_t".into(),
+            _ => format!("{}_t", c_prefix(name)),
+        },
+        Type::Record { .. } => format!("{}_t", c_prefix(name)),
+        Type::Handle(_) => unreachable!("handle has no Query output type"),
     }
 }
 
