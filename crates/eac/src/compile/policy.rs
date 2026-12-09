@@ -34,6 +34,23 @@ struct Binding {
     ty: String,
     read_only: bool,
     pointer: bool,
+    initialized: bool,
+}
+
+struct Initialization {
+    query_fields: Vec<bool>,
+    locals: Vec<bool>,
+}
+
+impl Initialization {
+    fn intersect(&mut self, other: Self) {
+        for (local, other) in self.locals.iter_mut().zip(other.locals) {
+            *local &= other;
+        }
+        for (field, other) in self.query_fields.iter_mut().zip(other.query_fields) {
+            *field &= other;
+        }
+    }
 }
 
 struct Expr {
@@ -54,7 +71,7 @@ enum Node {
     Host(u8, Box<Expr>),
     Count(Box<Expr>, String, usize),
     Construct(Vec<Expr>),
-    ObjectChange(u8, String, Vec<Expr>),
+    ObjectChange(u8, String, Vec<Expr>, Option<usize>),
 }
 
 impl Expr {
@@ -75,7 +92,7 @@ impl Expr {
                 left.stack.max(right.stack),
                 left.has_side_effect || right.has_side_effect,
             ),
-            Node::Construct(values) | Node::ObjectChange(_, _, values) => {
+            Node::Construct(values) | Node::ObjectChange(_, _, values, _) => {
                 let depth = values.iter().map(|value| value.depth).max().unwrap_or(0);
                 let stack = values
                     .iter()
@@ -96,6 +113,21 @@ impl Expr {
             stack,
             has_side_effect,
         })
+    }
+
+    fn creation_guard(&self) -> Option<(usize, bool)> {
+        let Node::Binary(0x20, inverted, left, right) = &self.node else {
+            return None;
+        };
+        for (call, status) in [(left, right), (right, left)] {
+            if let Node::ObjectChange(20, _, _, Some(slot)) = &call.node
+                && status.ty == STATUS
+                && matches!(status.node, Node::Constant(Literal::Unsigned(0)))
+            {
+                return Some((*slot, !inverted));
+            }
+        }
+        None
     }
 
     fn emit(self, code: &mut Vec<Instruction>) {
@@ -157,11 +189,16 @@ impl Expr {
                 }
                 code.push(Instruction::Typed(0x0b, self.ty));
             }
-            Node::ObjectChange(opcode, kind, arguments) => {
+            Node::ObjectChange(opcode, kind, arguments, output) => {
                 for argument in arguments {
                     argument.emit(code);
                 }
                 code.push(Instruction::Host(opcode, Some(kind)));
+                // CREATE pushes ApiStatus then Ref on success. Host failures
+                // terminate the policy with its sticky fault.
+                if let Some(slot) = output {
+                    code.push(Instruction::Index(0x03, slot));
+                }
             }
         }
     }
@@ -341,6 +378,7 @@ impl Compiler<'_, '_> {
                 ty: ty.into(),
                 read_only,
                 pointer,
+                initialized: true,
             },
         ));
         Ok(())
@@ -364,16 +402,44 @@ impl Compiler<'_, '_> {
         Ok(())
     }
 
-    fn assigned(&self) -> Vec<bool> {
-        self.output
-            .as_ref()
-            .map(|output| output.assigned.clone())
-            .unwrap_or_default()
+    fn initialization(&self) -> Initialization {
+        Initialization {
+            query_fields: self
+                .output
+                .as_ref()
+                .map(|output| output.assigned.clone())
+                .unwrap_or_default(),
+            locals: self
+                .variables
+                .iter()
+                .map(|(_, binding)| binding.initialized)
+                .collect(),
+        }
     }
 
-    fn restore_assigned(&mut self, assigned: Vec<bool>) {
+    fn restore_initialization(&mut self, state: Initialization) {
         if let Some(output) = &mut self.output {
-            output.assigned = assigned;
+            output.assigned = state.query_fields;
+        }
+        for ((_, variable), initialized) in self.variables.iter_mut().zip(state.locals) {
+            variable.initialized = initialized;
+        }
+    }
+
+    fn initialize(&mut self, slot: usize) {
+        self.variables
+            .iter_mut()
+            .find(|(_, binding)| binding.slot == slot)
+            .expect("active local")
+            .1
+            .initialized = true;
+    }
+
+    fn apply_creation_guard(&mut self, guard: Option<(usize, bool)>, branch: bool) {
+        if let Some((slot, success)) = guard
+            && branch == success
+        {
+            self.initialize(slot);
         }
     }
 
@@ -499,47 +565,51 @@ impl Compiler<'_, '_> {
         }
         if self.tokens.eat("if") {
             let condition = self.condition()?;
+            let guard = condition.creation_guard();
             condition.emit(&mut self.function.code);
             let otherwise = jump(&mut self.function.code, 0x31);
-            let incoming = self.assigned();
+            let incoming = self.initialization();
+            self.apply_creation_guard(guard, true);
             let then_returns = self.statement(level + 1, false)?;
-            if self.tokens.eat("else") {
+            let then_state = self.initialization();
+            self.restore_initialization(incoming);
+            self.apply_creation_guard(guard, false);
+            let (else_returns, end) = if self.tokens.eat("else") {
                 let end = (!then_returns).then(|| jump(&mut self.function.code, 0x30));
                 patch(&mut self.function.code, otherwise);
-                let then_assigned = self.assigned();
-                self.restore_assigned(incoming);
-                let else_returns = self.statement(level + 1, false)?;
-                if !then_returns {
-                    if else_returns {
-                        self.restore_assigned(then_assigned);
-                    } else if let Some(output) = &mut self.output {
-                        for (after_else, after_then) in
-                            output.assigned.iter_mut().zip(then_assigned)
-                        {
-                            *after_else &= after_then;
-                        }
-                    }
+                (self.statement(level + 1, false)?, end)
+            } else {
+                patch(&mut self.function.code, otherwise);
+                (false, None)
+            };
+            if !then_returns {
+                if else_returns {
+                    self.restore_initialization(then_state);
+                } else {
+                    let mut merged = self.initialization();
+                    merged.intersect(then_state);
+                    self.restore_initialization(merged);
                 }
-                if let Some(end) = end {
-                    patch(&mut self.function.code, end);
-                }
-                return Ok(then_returns && else_returns);
             }
-            patch(&mut self.function.code, otherwise);
-            self.restore_assigned(incoming);
-            return Ok(false);
+            if let Some(end) = end {
+                patch(&mut self.function.code, end);
+            }
+            return Ok(then_returns && else_returns);
         }
         if self.tokens.eat("while") {
             let start = self.function.code.len();
             let condition = self.condition()?;
+            let guard = condition.creation_guard();
             condition.emit(&mut self.function.code);
             let end = jump(&mut self.function.code, 0x31);
-            let incoming = self.assigned();
+            let incoming = self.initialization();
+            self.apply_creation_guard(guard, true);
             if !self.statement(level + 1, false)? {
                 self.function.code.push(Instruction::Index(0x30, start));
             }
             patch(&mut self.function.code, end);
-            self.restore_assigned(incoming);
+            self.restore_initialization(incoming);
+            self.apply_creation_guard(guard, false);
             return Ok(false);
         }
 
@@ -570,13 +640,28 @@ impl Compiler<'_, '_> {
             if slot >= 256 {
                 return Err(Error::Limit);
             }
-            self.tokens.expect("=")?;
-            let value = self.initializer(&kind, 0)?;
+            let value = if !read_only
+                && matches!(self.schema.types[&kind], Type::Reference(_))
+                && self.tokens.at(";")
+            {
+                None
+            } else {
+                self.tokens.expect("=")?;
+                Some(self.initializer(&kind, 0)?)
+            };
             self.tokens.expect(";")?;
             self.add(name, slot, &kind, read_only, false)?;
             self.function.locals.push(kind);
-            value.emit(&mut self.function.code);
-            self.function.code.push(Instruction::Index(0x03, slot));
+            if let Some(value) = value {
+                value.emit(&mut self.function.code);
+                self.function.code.push(Instruction::Index(0x03, slot));
+            } else {
+                self.variables
+                    .last_mut()
+                    .expect("declared local")
+                    .1
+                    .initialized = false;
+            }
             return Ok(false);
         }
         if read_only {
@@ -599,6 +684,7 @@ impl Compiler<'_, '_> {
         self.tokens.expect(";")?;
         value.emit(&mut self.function.code);
         self.function.code.push(Instruction::Index(0x03, slot));
+        self.initialize(slot);
         Ok(false)
     }
 
@@ -699,6 +785,9 @@ impl Compiler<'_, '_> {
             Kind::Name if self.tokens.eat("(") => (self.call(token.text, level)?, false),
             Kind::Name => {
                 if let Some(binding) = self.binding(token.text) {
+                    if !binding.initialized {
+                        return Err(self.tokens.error("reference may be uninitialized"));
+                    }
                     (
                         Expr::new(&binding.ty, Node::Local(binding.slot))?,
                         binding.pointer,
@@ -757,10 +846,15 @@ impl Compiler<'_, '_> {
             }
             _ => {}
         }
-        let (prefix, opcode) = [("_count", 10), ("_update", 21), ("_destroy", 22)]
-            .into_iter()
-            .find_map(|(suffix, opcode)| name.strip_suffix(suffix).map(|prefix| (prefix, opcode)))
-            .ok_or_else(|| self.tokens.error(&format!("unsupported C call {name}")))?;
+        let (prefix, opcode) = [
+            ("_count", 10),
+            ("_create", 20),
+            ("_update", 21),
+            ("_destroy", 22),
+        ]
+        .into_iter()
+        .find_map(|(suffix, opcode)| name.strip_suffix(suffix).map(|prefix| (prefix, opcode)))
+        .ok_or_else(|| self.tokens.error(&format!("unsupported C call {name}")))?;
         let kind = self
             .schema
             .types
@@ -816,29 +910,57 @@ impl Compiler<'_, '_> {
                 .error("object mutation requires a Transition and a declared writes target"));
         }
         self.tokens.expect(",")?;
-        let target = self.expression(1, level)?;
-        if !matches!(&self.schema.types[&target.ty], Type::Reference(object) if object == kind) {
-            return Err(self
-                .tokens
-                .error("object mutation requires a reference to the declared target type"));
+        let mut arguments = vec![transition];
+        if opcode != 20 {
+            let target = self.expression(1, level)?;
+            if !matches!(&self.schema.types[&target.ty], Type::Reference(object) if object == kind)
+            {
+                return Err(self
+                    .tokens
+                    .error("object mutation requires a reference to the declared target type"));
+            }
+            arguments.push(target);
         }
-        let mut arguments = vec![transition, target];
-        if opcode == 21 {
-            self.tokens.expect(",")?;
+        if matches!(opcode, 20 | 21) {
+            if opcode == 21 {
+                self.tokens.expect(",")?;
+            }
             self.tokens.expect("&")?;
             let name = self.tokens.identifier()?;
             let attributes = self
                 .binding(name)
                 .ok_or_else(|| self.tokens.error("unknown attributes variable"))?;
-            if attributes.pointer || attributes.ty != kind {
-                return Err(self
-                    .tokens
-                    .error("update requires a local attributes value of the target type"));
+            if attributes.pointer || !attributes.initialized || attributes.ty != kind {
+                return Err(self.tokens.error(
+                    "object mutation requires a local attributes value of the target type",
+                ));
             }
             arguments.push(Expr::new(kind, Node::Local(attributes.slot))?);
         }
+        let output = if opcode == 20 {
+            self.tokens.expect(",")?;
+            self.tokens.expect("&")?;
+            let name = self.tokens.identifier()?;
+            let out = self
+                .binding(name)
+                .ok_or_else(|| self.tokens.error("unknown out variable"))?;
+            if out.read_only
+                || out.pointer
+                || !matches!(&self.schema.types[&out.ty], Type::Reference(object) if object == kind)
+            {
+                return Err(self
+                    .tokens
+                    .error("create requires a mutable output of the target reference type"));
+            }
+            Some(out.slot)
+        } else {
+            None
+        };
         self.tokens.expect(")")?;
-        Expr::new(STATUS, Node::ObjectChange(opcode, kind.into(), arguments))
+        Expr::new(
+            STATUS,
+            Node::ObjectChange(opcode, kind.into(), arguments, output),
+        )
     }
 
     fn binary(&self, operator: &str, left: Expr, right: Expr) -> Result<Expr> {

@@ -171,3 +171,63 @@ fn can_pin_a_foreign_object_and_its_reference_in_a_transition() {
     let signed = sign(&compiled, &key).unwrap();
     verify_with_imports(&signed, key.verifying_key().as_bytes(), &[&owner]).unwrap();
 }
+
+#[test]
+fn creates_a_typed_object_and_uses_the_reference_only_after_success() {
+    let guarded = r#"
+    ea_inventory_ItemRef_t created;
+    if (ea_inventory_Item_create(transition, &replacement, &created) != EA_API_OK)
+        return EA_POLICY_ERROR;
+    if (ea_inventory_Item_update(transition, created, &replacement) != EA_API_OK)"#;
+    let policy = C
+        .replace(
+            "    const ea_inventory_ItemRef_t ref = request->target;\n",
+            "",
+        )
+        .replace(
+            "    if (ea_inventory_Item_update(transition, ref, &replacement) != EA_API_OK)",
+            guarded,
+        );
+    let artifact = inventory(IDL, &policy).unwrap();
+    assert!(
+        artifact
+            .windows(4)
+            .any(|instruction| instruction == [0x83, 0x18, 0x34, 20])
+    );
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let signed = sign(&artifact, &key).unwrap();
+    verify(&signed, key.verifying_key().as_bytes()).unwrap();
+
+    let wrong_branch = policy.replace(
+        "create(transition, &replacement, &created) != EA_API_OK",
+        "create(transition, &replacement, &created) == EA_API_OK",
+    );
+    assert!(
+        inventory(IDL, &wrong_branch)
+            .unwrap_err()
+            .to_string()
+            .contains("reference may be uninitialized")
+    );
+
+    let ignored_status = policy.replace(
+        "    if (ea_inventory_Item_create(transition, &replacement, &created) != EA_API_OK)\n        return EA_POLICY_ERROR;",
+        "    ea_api_status_t status = ea_inventory_Item_create(transition, &replacement, &created);",
+    );
+    assert!(
+        inventory(IDL, &ignored_status)
+            .unwrap_err()
+            .to_string()
+            .contains("reference may be uninitialized")
+    );
+
+    let wrong_out = policy.replace(
+        "ea_inventory_ItemRef_t created;",
+        "ea_inventory_OtherRef_t created;",
+    );
+    assert!(
+        inventory(IDL, &wrong_out)
+            .unwrap_err()
+            .to_string()
+            .contains("mutable output of the target reference type")
+    );
+}
