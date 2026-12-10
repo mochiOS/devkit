@@ -48,6 +48,11 @@ allowance. Ambiguous selection fails rather than choosing unpredictably.
 - `msign package verify`: low-level package verification
 - `development-pki`: reproducible development trust fixtures
 
+## Samples
+
+- [samples/hello](samples/hello): minimal C application for the native SDK.
+  `build.sh` compiles it with `/system/developer/bin/clang` and runs the result.
+
 ## Application SDK
 
 `AppCore` (`mochios-appcore`) is the supported Rust entry point for GUI
