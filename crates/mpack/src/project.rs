@@ -86,6 +86,9 @@ struct PayloadConfig {
     mode: u32,
     #[serde(default)]
     binary: bool,
+    /// `[[binary]].kind` for `binary = true` payloads. Defaults to application.
+    #[serde(default)]
+    kind: Option<String>,
     #[serde(default)]
     requires: Vec<String>,
 }
@@ -96,6 +99,8 @@ struct ReleaseConfig {
     repository: String,
     tag: String,
     asset: String,
+    #[serde(default)]
+    min_os_version: Option<String>,
 }
 
 fn deserialize_mode<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
@@ -188,6 +193,8 @@ struct PreparedProject {
 struct PreparedEntry {
     source: PathBuf,
     container_path: PathBuf,
+    digest: String,
+    size: u64,
 }
 
 pub fn project(args: ProjectArgs) -> Result<()> {
@@ -217,6 +224,14 @@ pub fn project(args: ProjectArgs) -> Result<()> {
                 destination.display()
             )
         })?;
+        let (copied_digest, copied_size) = sha256_file(&destination)
+            .with_context(|| format!("failed to hash {}", destination.display()))?;
+        if copied_digest != entry.digest || copied_size != entry.size {
+            bail!(
+                "payload changed while packaging: {}",
+                entry.source.display()
+            );
+        }
     }
     let manifest_path = staging.path().join("manifest.toml");
     fs::write(&manifest_path, &prepared.manifest)
@@ -329,10 +344,12 @@ fn prepare(config: &ProjectConfig, project_dir: &Path) -> Result<PreparedProject
             for capability in &payload.requires {
                 validate_capability(capability)?;
             }
+            let binary_kind = payload.kind.as_deref().unwrap_or("application");
+            validate_binary_kind(binary_kind)?;
             binaries.push(GeneratedBinary {
                 path: install_path.clone(),
                 file: file_id,
-                kind: String::from("application"),
+                kind: binary_kind.to_string(),
                 requires: payload.requires.clone(),
             });
             if config.package.kind == PackageKind::Application && entry_relative.is_none() {
@@ -340,6 +357,8 @@ fn prepare(config: &ProjectConfig, project_dir: &Path) -> Result<PreparedProject
             }
         } else if !payload.requires.is_empty() {
             bail!("payload.requires is only valid when binary = true: {install_path}");
+        } else if payload.kind.is_some() {
+            bail!("payload.kind is only valid when binary = true: {install_path}");
         }
 
         if bundle_relative.as_deref() == Some("appicon.png") {
@@ -348,6 +367,8 @@ fn prepare(config: &ProjectConfig, project_dir: &Path) -> Result<PreparedProject
         entries.push(PreparedEntry {
             source,
             container_path,
+            digest,
+            size,
         });
     }
 
@@ -505,6 +526,10 @@ fn validate_release(release: &ReleaseConfig) -> Result<()> {
     if !release.asset.ends_with(".mpkg") {
         bail!("release.asset must end with .mpkg: {}", release.asset);
     }
+    if let Some(min_os_version) = &release.min_os_version {
+        validate_version(min_os_version)
+            .with_context(|| format!("release.min_os_version is invalid: {min_os_version}"))?;
+    }
     Ok(())
 }
 
@@ -591,6 +616,13 @@ fn validate_relative_path(name: &str, value: &str) -> Result<()> {
         )
     }) {
         bail!("{name} must stay within the project directory: {value}");
+    }
+    Ok(())
+}
+
+fn validate_binary_kind(kind: &str) -> Result<()> {
+    if !matches!(kind, "application" | "library" | "service") {
+        bail!("payload.kind must be one of application, library, service: {kind}");
     }
     Ok(())
 }

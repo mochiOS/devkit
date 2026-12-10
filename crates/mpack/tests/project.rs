@@ -146,6 +146,7 @@ mode = "0644"
 repository = "mochiOS/app-distribution-test"
 tag = "v{version}"
 asset = "{id}-{version}-{architecture}.mpkg"
+min_os_version = "26.0.0"
 "#,
     ));
     let first = fixture.path().join("first.mpkg");
@@ -285,6 +286,63 @@ mode = "0644"
         binaries[0]["path"].as_str(),
         Some("/applications/Hello.app/entry.elf")
     );
+}
+
+#[test]
+fn payload_kind_is_emitted_for_binaries() {
+    let fixture = Fixture::new();
+    fixture.write("library", b"library");
+    let config = fixture.config(&binary_config(
+        r#"[[payload]]
+source = "library"
+path = "/libraries/libhello.so"
+mode = "0644"
+binary = true
+kind = "library"
+requires = []
+"#,
+    ));
+    let output_path = fixture.path().join("out.mpkg");
+
+    let output = fixture.run(&config, &output_path, false);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let archive = entries(&fs::read(&output_path).unwrap());
+    let manifest = manifest(&archive);
+    let binaries = manifest["binary"].as_array().unwrap();
+    assert_eq!(binaries[0]["kind"].as_str(), Some("library"));
+}
+
+#[test]
+fn rejects_invalid_or_misplaced_payload_kind() {
+    let fixture = Fixture::new();
+    fixture.write("tool", b"tool");
+    let invalid = fixture.config(&binary_config(
+        r#"[[payload]]
+source = "tool"
+path = "/bin/hello"
+mode = "0755"
+binary = true
+kind = "driver"
+"#,
+    ));
+    let output = fixture.run(&invalid, &fixture.path().join("invalid.mpkg"), false);
+    assert_failure(&output, "payload.kind");
+
+    let misplaced = fixture.config(&binary_config(
+        r#"[[payload]]
+source = "tool"
+path = "/bin/hello"
+mode = "0755"
+kind = "library"
+"#,
+    ));
+    let output = fixture.run(&misplaced, &fixture.path().join("misplaced.mpkg"), false);
+    assert_failure(&output, "only valid when binary = true");
 }
 
 #[test]
