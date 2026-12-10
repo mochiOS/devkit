@@ -4,6 +4,7 @@ mod linux_package;
 mod manifest;
 mod mpkg;
 mod package;
+mod project;
 
 use anyhow::Result;
 use clap::Parser;
@@ -17,5 +18,6 @@ fn main() -> Result<()> {
         Command::Pack(args) => package::pack(args),
         Command::Create(args) => mpkg::create(args),
         Command::Linux(args) => linux_package::create(args),
+        Command::Project(args) => project::project(args),
     }
 }

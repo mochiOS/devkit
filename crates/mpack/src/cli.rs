@@ -15,6 +15,7 @@ pub enum Command {
     Pack(PackArgs),
     Create(CreateArgs),
     Linux(LinuxArgs),
+    Project(ProjectArgs),
 }
 
 #[derive(Debug, Args)]
@@ -86,6 +87,18 @@ pub struct PackArgs {
 
     #[arg(long)]
     pub release: bool,
+
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectArgs {
+    #[arg(long)]
+    pub config: PathBuf,
+
+    #[arg(short, long)]
+    pub output: PathBuf,
 
     #[arg(long)]
     pub force: bool,
