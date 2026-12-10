@@ -621,8 +621,11 @@ fn validate_relative_path(name: &str, value: &str) -> Result<()> {
 }
 
 fn validate_binary_kind(kind: &str) -> Result<()> {
-    if !matches!(kind, "application" | "library" | "service") {
-        bail!("payload.kind must be one of application, library, service: {kind}");
+    // `builtin_bind` consumes `kind = "library"`; every other executable
+    // binary is declared as `application`. No consumer validates a
+    // `service` kind yet, so do not accept it until one does.
+    if !matches!(kind, "application" | "library") {
+        bail!("payload.kind must be one of application, library: {kind}");
     }
     Ok(())
 }

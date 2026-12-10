@@ -321,17 +321,19 @@ requires = []
 fn rejects_invalid_or_misplaced_payload_kind() {
     let fixture = Fixture::new();
     fixture.write("tool", b"tool");
-    let invalid = fixture.config(&binary_config(
-        r#"[[payload]]
+    for kind in ["driver", "service"] {
+        let invalid = fixture.config(&binary_config(&format!(
+            r#"[[payload]]
 source = "tool"
 path = "/bin/hello"
 mode = "0755"
 binary = true
-kind = "driver"
-"#,
-    ));
-    let output = fixture.run(&invalid, &fixture.path().join("invalid.mpkg"), false);
-    assert_failure(&output, "payload.kind");
+kind = "{kind}"
+"#
+        )));
+        let output = fixture.run(&invalid, &fixture.path().join("invalid.mpkg"), false);
+        assert_failure(&output, "payload.kind");
+    }
 
     let misplaced = fixture.config(&binary_config(
         r#"[[payload]]
