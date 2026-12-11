@@ -18,43 +18,8 @@
       "source": "$(RUST_TARGET_DIR)/x86_64-unknown-mochios/release/libappcore.rlib",
       "area": "sdk-framework",
       "destination": "libappcore.rlib"
-    },
-    {
-      "source": "out/mdp/native/system",
-      "area": "system",
-      "destination": "",
-      "when": {
-        "USER_INSTALL_DEVELOPER_TOOLS": "y"
-      },
-      "preserve_links": true
-    },
-    {
-      "source": "out/mdp/native/manifests",
-      "area": "manifests",
-      "destination": "",
-      "when": {
-        "USER_INSTALL_DEVELOPER_TOOLS": "y"
-      }
     }
   ],
-  "metadata": {
-    "builtins": [
-      {
-        "manifest": "development-tools.toml",
-        "directory": "development-tools",
-        "when": {
-          "USER_INSTALL_DEVELOPER_TOOLS": "y"
-        }
-      },
-      {
-        "manifest": "vim.toml",
-        "directory": "vim",
-        "when": {
-          "USER_INSTALL_DEVELOPER_TOOLS": "y"
-        }
-      }
-    ]
-  },
   "bindings": {
     "SOURCE_DEVKIT": "$(PROJECT)"
   }
