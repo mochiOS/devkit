@@ -51,7 +51,8 @@ allowance. Ambiguous selection fails rather than choosing unpredictably.
 ## Samples
 
 - [samples/hello](samples/hello): minimal C application for the native SDK.
-  `build.sh` compiles it with `/system/developer/bin/clang` and runs the result.
+  `build.sh` compiles it with `clang` from the installed developer-tools package
+  (`/libraries/mochios-sdk/bin`) and runs the result.
 
 ## Application SDK
 
