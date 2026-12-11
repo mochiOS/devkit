@@ -14,7 +14,9 @@ SDK生成やツールのインストールはこのドライバでは行いま�
 ## SDKとツールの選択
 
 SDKは`--mochios-sdk`、`MOCHIOS_SDK`、明示した`--sysroot=SDK/sysroot`の親、
-ドライバの`bin/`の親の順で選びます。必須ファイルの欠落・空ファイルはエラーです。
+ドライバの`bin/`の親、存在する場合だけ`/libraries/mochios-sdk`の順で選びます。
+後者は`org.mochios.development-tools`パッケージの配置先です。
+必須ファイルの欠落・空ファイルはエラーです。
 SDKの`lib/crt0.o`、`lib/linker.ld`、`lib/libmochi_user_newlib_runtime.a`、
 `sysroot/lib/libc.a`、`sysroot/lib/libm.a`とcompiler runtimeを使用します。
 補助オブジェクトは存在だけでは自動追加しません。必要なら通常の入力として明示します。
@@ -101,8 +103,10 @@ clangのpipe出力を失っていたnewlibの終了callback登録上限はソー
 owned snapshotにも共有転送を接続し、compile / link失敗時の旧ELF維持、改変拒否、
 cleanupまで全gateが成功しました。321では通常PATHのclang / ld / ld.lld / msignを
 使って同じ全gateが成功しています。追加のSDK / target引数や診断tool directoryは使いません。
-ツールと提供SDKは/system/developerへまとめ、/system/binの相対symlinkから利用します。
-USER_INSTALL_DEVELOPER_TOOLS=yで既存のbuild済み入力を配置し、SDK生成は行いません。
+ツールと提供SDKは`org.mochios.development-tools` MPKGとして
+`/libraries/mochios-sdk`へ配置し、`/libraries/mochios-sdk/bin`を使って実行します。
+Systemイメージには含めません。`mmake development-tools-package`は既存の
+build済み入力を配置するだけで、SDK生成は行いません。
 詳細はrootのdocs/services/posix-native-development-tools.mdです。
 
 埋め込み宣言の共通認可policyへの接続、実行時の共通署名検証とCapability同意、ネットワーク依存を含むmsign、

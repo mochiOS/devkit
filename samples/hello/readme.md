@@ -5,23 +5,27 @@ optional first argument.
 
 ## Requirements
 
-The image must be built with `USER_INSTALL_DEVELOPER_TOOLS=y`, which stages the
-SDK and the clang driver under `/system/developer` (see
-`docs/services/posix-native-development-tools.md`).
+Install the `org.mochios.development-tools` MPKG with `pkg install` (see
+`docs/services/posix-native-development-tools.md`). The package places the SDK
+and the clang driver under `/libraries/mochios-sdk`; they are not part of the
+System image.
 
 ## Build and run in the guest
 
 ```sh
-/system/developer/samples/hello/build.sh
+/libraries/mochios-sdk/samples/hello/build.sh
 ```
 
-`build.sh` invokes `/system/developer/bin/clang` and lets the driver find its
-SDK next to itself; no SDK path or target flag is passed. The System image is
-immutable, so the executable is written to `${TMPDIR:-/tmp}/hello` and then run.
-Override the executable path when needed:
+`build.sh` invokes `/libraries/mochios-sdk/bin/clang` (override with `CC`),
+puts `/libraries/mochios-sdk/bin` on `PATH` so clang can find the mochiOS `ld`,
+and lets the driver find its SDK next to itself; no SDK path or target flag is
+passed. The same `PATH` entry lets you run `clang`, `ld` and `msign` without the
+full path. The System image is immutable, so the
+executable is written to `${TMPDIR:-/tmp}/hello` and then run. Override the
+executable path when needed:
 
 ```sh
-OUTPUT=$HOME/hello /system/developer/samples/hello/build.sh
+OUTPUT=$HOME/hello /libraries/mochios-sdk/samples/hello/build.sh
 ```
 
 The script exits non-zero when the compiler is missing or the build fails; it
@@ -29,10 +33,10 @@ never runs a stale executable or reports a failed build as success.
 
 ## Signing test packages
 
-A public development signing identity is staged at
-`/system/developer/test-identity` (certificate, key and Root public key). It is
-test material only and must never be trusted by a production image. Import it
-with `msign identity import`; the directory's `readme.md` shows the commands.
+The development-tools package contains no certificate, key or token. The
+public development signing identity in `tools/devkit/fixtures/development` is
+test material only and is injected by the test harness, never shipped in the
+package. Never trust it in a production image.
 
 ## Not included
 
