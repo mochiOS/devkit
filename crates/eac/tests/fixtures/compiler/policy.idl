@@ -1,0 +1,31 @@
+#include <effect.idl>
+
+module example {
+    @ea::object_type
+    @ea::lifecycle(ea::EXPLICIT)
+    struct Record {
+        uint64 capacity;
+    };
+
+    struct Request {
+        uint32 level;
+        boolean enabled;
+    };
+
+    interface Operations {
+        @ea::effect
+        @ea::modes(mask = 3)
+        ea::OperationResult consider(in ea::RequestKey key, in Request request);
+
+        @ea::resource_constraint("::example::Record")
+        @ea::reads("::example::Record")
+        ea::PolicyResult record_limit();
+
+        @ea::operation_constraint("::example::Operations::consider")
+        ea::PolicyResult valid_level();
+
+        @ea::invariant
+        @ea::reads("::example::Record")
+        ea::PolicyResult bounded_count();
+    };
+};

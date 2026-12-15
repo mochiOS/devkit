@@ -2,7 +2,7 @@
   "format": 1,
   "steps": [
     "env CARGO_HOME=\"${CARGO_HOME:-${HOME}/.cargo}\" CARGO_BUILD_JOBS=\"${MMAKE_JOBS}\" cargo build --offline $(CARGO_PATCHES) --release --manifest-path $(PROJECT)/Cargo.toml --package msign --target-dir $(HOST_TOOLS_DIR)",
-    "env CARGO_HOME=\"${CARGO_HOME:-${HOME}/.cargo}\" CARGO_BUILD_JOBS=\"${MMAKE_JOBS}\" cargo build --offline $(CARGO_PATCHES) --release --manifest-path $(PROJECT)/Cargo.toml --package mpack --target-dir $(HOST_TOOLS_DIR)"
+    "env CARGO_HOME=\"${CARGO_HOME:-${HOME}/.cargo}\" CARGO_BUILD_JOBS=\"${MMAKE_JOBS}\" cargo build --offline $(CARGO_PATCHES) --release --manifest-path $(PROJECT)/Cargo.toml --package mpack --package eac --target-dir $(HOST_TOOLS_DIR)"
   ],
   "package": {
     "name": "devkit-host",
@@ -22,6 +22,12 @@
       "source": "$(MPACK)",
       "area": "host-tools",
       "destination": "mpack",
+      "mode": 493
+    },
+    {
+      "source": "$(EAC)",
+      "area": "host-tools",
+      "destination": "eac",
       "mode": 493
     }
   ],

@@ -1,0 +1,7 @@
+module consumer {
+    interface Results {
+        @ea::query
+        @ea::return_budget(deliveries = 1, bytes = 16)
+        ::contract::Decision decide(in ::contract::Request request);
+    };
+};
