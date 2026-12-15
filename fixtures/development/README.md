@@ -11,5 +11,10 @@ maximum lifetime; the generator uses stable six-day time buckets so cached build
 remain reproducible within a bucket. Rotating this fixture also requires rebuilding
 and re-signing every bundled development mpkg.
 
+`issuer.pub` is the DeveloperCA Issuer public key derived from `issuer.key`. It is
+the key `msign package verify --root-public-key` expects for Developer
+Certificates issued by this fixture; `root.pub` is the Root key and does not
+verify those certificates directly.
+
 Production builds must set `MOCHIOS_DEVELOPER_ROOT_PUBLIC_KEYS_HEX` and use certificates
 issued outside the normal source and image build environments.

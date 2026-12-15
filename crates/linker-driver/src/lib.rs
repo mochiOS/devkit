@@ -33,7 +33,7 @@ pub const HELP: &str = "mochiOS ld: ld.lld with mochiOS runtime and msign ELF si
 usage: ld [OPTIONS] FILE...
   -o FILE                   Output (default: a.out)
   -L PATH, -l NAME, -T FILE  Forward library and script options to ld.lld
-  --mochios-sdk PATH         SDK root (otherwise MOCHIOS_SDK or ../ relative to ld)
+  --mochios-sdk PATH         SDK root (otherwise MOCHIOS_SDK, ../ relative to ld, or /libraries/mochios-sdk)
   --mochios-lld PATH         ld.lld executable (otherwise sibling or MOCHIOS_LLD)
   --mochios-msign PATH       msign executable (otherwise sibling or MOCHIOS_MSIGN)
   --compiler-runtime NAME   libgcc or compiler-rt (otherwise SDK manifest)
