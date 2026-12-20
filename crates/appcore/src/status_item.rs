@@ -152,22 +152,35 @@ impl StatusItemRegistry {
         symbol: impl Fn(SystemStatusItem) -> &'static str,
     ) -> Result<Self> {
         let mut registry = Self::new();
-        let controls = manifest.lines().map(str::trim)
-            .skip_while(|line| *line != "[application]").skip(1)
-            .take_while(|line| !line.starts_with('['))
-            .filter_map(|line| line.split_once('='))
-            .find(|(key, _)| key.trim() == "system_controls")
-            .and_then(|(_, list)| list.trim().strip_prefix('[')?.strip_suffix(']'))
+        let document =
+            toml::from_str::<toml::Table>(manifest).map_err(|_| Error::InvalidArgument)?;
+        if document
+            .get("package")
+            .and_then(|v| v.get("id"))
+            .and_then(|v| v.as_str())
+            != Some("org.mochios.settings")
+        {
+            return Err(Error::InvalidArgument);
+        }
+        let controls = document
+            .get("application")
+            .and_then(|v| v.get("system_controls"))
+            .and_then(|v| v.as_array())
             .ok_or(Error::InvalidArgument)?;
-        for field in controls.split(',') {
-            let (kind, title) = match field.trim() {
-                r#""input""# => (SystemStatusItem::InputMethod, "Input Method"),
-                r#""notifications""# => (SystemStatusItem::Notifications, "Notifications"),
-                r#""battery""# => (SystemStatusItem::Battery, "Battery"),
-                r#""network""# => (SystemStatusItem::Network, "Wi-Fi"),
-                r#""volume""# => {
-                    registry.register(StatusItem::application("org.mochios.settings", "volume",
-                        "Volume", "volume-high", ApplicationStatusAction::OpenApplication)?)?;
+        for field in controls {
+            let (kind, title) = match field.as_str().ok_or(Error::InvalidArgument)? {
+                "input" => (SystemStatusItem::InputMethod, "Input Method"),
+                "notifications" => (SystemStatusItem::Notifications, "Notifications"),
+                "battery" => (SystemStatusItem::Battery, "Battery"),
+                "network" => (SystemStatusItem::Network, "Wi-Fi"),
+                "volume" => {
+                    registry.register(StatusItem::application(
+                        "org.mochios.settings",
+                        "volume",
+                        "Volume",
+                        "volume-high",
+                        ApplicationStatusAction::OpenApplication,
+                    )?)?;
                     continue;
                 }
                 _ => return Err(Error::InvalidArgument),

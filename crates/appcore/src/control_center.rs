@@ -4,7 +4,136 @@
 //! cannot crash Binder. Binder renders every card with the standard ViewKit
 //! controls and applies the user's ordering and visibility preferences.
 
+use crate::localization::Language;
 use crate::{Error, Result};
+
+#[allow(unused)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetworkState {
+    Unavailable,
+    Disabled,
+    Disconnected,
+    Connecting,
+
+    Connected {
+        network_name: Option<String>,
+        signal_strength: Option<u8>,
+        interface: Option<String>,
+        address: Option<String>,
+    },
+}
+
+impl Default for NetworkState {
+    fn default() -> Self {
+        Self::Unavailable
+    }
+}
+
+impl NetworkState {
+    pub fn available(&self) -> bool {
+        !matches!(self, Self::Unavailable)
+    }
+
+    pub fn enabled(&self) -> bool {
+        !matches!(self, Self::Unavailable | Self::Disabled)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BatteryState {
+    pub available: bool,
+    pub charging: bool,
+    pub percentage: u8,
+}
+
+impl NetworkState {
+    pub fn details(&self, language: Language) -> (&str, [(&str, &str); 3]) {
+        let (status, network_name, interface, address) = match self {
+            NetworkState::Unavailable => (
+                language.text("Unavailable", "利用できません"),
+                "—",
+                "—",
+                "—",
+            ),
+            NetworkState::Disabled => (language.text("Off", "オフ"), "—", "—", "—"),
+            NetworkState::Disconnected => (language.text("Not connected", "未接続"), "—", "—", "—"),
+            NetworkState::Connecting => (language.text("Connecting…", "接続中…"), "—", "—", "—"),
+            NetworkState::Connected {
+                network_name,
+                interface,
+                address,
+                ..
+            } => (
+                language.text("Connected", "接続済み"),
+                network_name
+                    .as_deref()
+                    .unwrap_or_else(|| language.text("Connected network", "接続先のネットワーク")),
+                interface.as_deref().unwrap_or("—"),
+                address.as_deref().unwrap_or("—"),
+            ),
+        };
+        let details = [
+            (language.text("Network", "ネットワーク"), network_name),
+            (language.text("Interface", "インターフェース"), interface),
+            (language.text("IP address", "IP アドレス"), address),
+        ];
+
+        (status, details)
+    }
+
+    #[cfg(target_os = "mochios")]
+    pub fn read() -> Self {
+        use mochi_user_platform::mboot_wifi;
+
+        let Ok(status) = mboot_wifi::status() else {
+            return Self::Unavailable;
+        };
+        if !status.available {
+            return Self::Unavailable;
+        }
+        if !status.enabled {
+            return Self::Disabled;
+        }
+        if !status.connected {
+            return Self::Disconnected;
+        }
+        Self::Connected {
+            network_name: (!status.ssid.is_empty()).then_some(status.ssid),
+            signal_strength: None,
+            interface: (!status.interface.is_empty()).then_some(status.interface),
+            address: (!status.address.is_empty()).then_some(status.address),
+        }
+    }
+
+    #[cfg(target_os = "mochios")]
+    pub fn request_enabled(enabled: bool) -> Result<()> {
+        mochi_user_platform::mboot_wifi::set_enabled(enabled).map_err(|_| Error::System(5))
+    }
+}
+
+impl BatteryState {
+    pub fn details(&self, language: Language) -> (String, Option<&'static str>) {
+        let value = if self.available {
+            format!("{}%", self.percentage.min(100))
+        } else {
+            language
+                .text(
+                    "Battery information is unavailable.",
+                    "バッテリー情報を取得できません",
+                )
+                .into()
+        };
+
+        let power = self.available.then(|| {
+            if self.charging {
+                language.text("Charging", "充電中")
+            } else {
+                language.text("On battery power", "バッテリーで動作中")
+            }
+        });
+        (value, power)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlCenterCardRow {
@@ -72,7 +201,10 @@ impl ControlCenterItem {
     pub fn refresh(&self) -> Result<()> {
         #[cfg(target_os = "mochios")]
         {
-            mochi_user_platform::workspace::refresh_control_center_card(&self.bundle_id, &self.item_id)?;
+            mochi_user_platform::workspace::refresh_control_center_card(
+                &self.bundle_id,
+                &self.item_id,
+            )?;
             Ok(())
         }
         #[cfg(not(target_os = "mochios"))]
@@ -83,9 +215,12 @@ impl ControlCenterItem {
     pub fn requested_card() -> Option<String> {
         let argument = std::env::args_os().nth(1)?.into_string().ok()?;
         let id = argument.strip_prefix("--control-center-card=")?;
-        (!id.is_empty() && id.len() <= 64 &&
-            id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
-            .then(|| id.to_owned())
+        (!id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+        .then(|| id.to_owned())
     }
 
     /// Publishes or replaces the card. Re-register to update its values.
