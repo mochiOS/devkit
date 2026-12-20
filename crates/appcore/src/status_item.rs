@@ -145,6 +145,38 @@ impl StatusItemRegistry {
     pub fn new() -> Self {
         Self::default()
     }
+    /// Load the system-owned Settings manifest only. Third-party manifests
+    /// continue to use application-scoped IDs through StatusItem::application.
+    pub fn from_settings_manifest(
+        manifest: &str,
+        symbol: impl Fn(SystemStatusItem) -> &'static str,
+    ) -> Result<Self> {
+        let mut registry = Self::new();
+        let controls = manifest.lines().map(str::trim)
+            .skip_while(|line| *line != "[application]").skip(1)
+            .take_while(|line| !line.starts_with('['))
+            .filter_map(|line| line.split_once('='))
+            .find(|(key, _)| key.trim() == "system_controls")
+            .and_then(|(_, list)| list.trim().strip_prefix('[')?.strip_suffix(']'))
+            .ok_or(Error::InvalidArgument)?;
+        for field in controls.split(',') {
+            let (kind, title) = match field.trim() {
+                r#""input""# => (SystemStatusItem::InputMethod, "Input Method"),
+                r#""notifications""# => (SystemStatusItem::Notifications, "Notifications"),
+                r#""battery""# => (SystemStatusItem::Battery, "Battery"),
+                r#""network""# => (SystemStatusItem::Network, "Wi-Fi"),
+                r#""volume""# => {
+                    registry.register(StatusItem::application("org.mochios.settings", "volume",
+                        "Volume", "volume-high", ApplicationStatusAction::OpenApplication)?)?;
+                    continue;
+                }
+                _ => return Err(Error::InvalidArgument),
+            };
+            registry.register(StatusItem::system(kind, title, symbol(kind))?)?;
+        }
+        Ok(registry)
+    }
+
     /// Updates metadata under a stable ID without changing registration order.
     pub fn register(&mut self, item: StatusItem) -> Result<()> {
         item.validate()?;
