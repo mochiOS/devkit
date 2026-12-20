@@ -640,7 +640,9 @@ fn validate_application_metadata(
                 || !ids.insert(id)
                 || title.len() > 40
                 || symbol.len() > 64
-                || action != "open-application"
+                || !matches!(action, "open-application" | "show-card")
+                || item.get("refresh").is_some_and(|value|
+                    action != "show-card" || value.as_str() != Some("background"))
             {
                 bail!("application.control_center_items contains an invalid item");
             }

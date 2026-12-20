@@ -14,7 +14,6 @@ pub use bundle::{Bundle, ResourceDirectory};
 pub mod keychain;
 pub mod localization;
 pub mod content_type;
-#[cfg(feature = "ui")]
 pub mod control_center;
 pub mod status_item;
 pub mod document;
@@ -54,7 +53,6 @@ pub use undo_responder::UndoResponder;
 
 #[cfg(feature = "ui")]
 pub use alert::Alert;
-#[cfg(feature = "ui")]
 pub use control_center::{ControlCenterCard, ControlCenterCardRow, ControlCenterItem};
 #[cfg(feature = "ui")]
 pub use document_controller::{DocumentController, DocumentInfo, DocumentMetadata, DocumentFile, DocumentFormat, DocumentIo, SaveRequest};

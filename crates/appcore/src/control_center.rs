@@ -68,6 +68,26 @@ impl ControlCenterItem {
         self
     }
 
+    /// Request a fresh snapshot without activating the provider's main window.
+    pub fn refresh(&self) -> Result<()> {
+        #[cfg(target_os = "mochios")]
+        {
+            mochi_user_platform::workspace::refresh_control_center_card(&self.bundle_id, &self.item_id)?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "mochios"))]
+        Err(Error::UnsupportedPlatform)
+    }
+
+    /// A refresh is a read-only request. It does not authorize mutations.
+    pub fn requested_card() -> Option<String> {
+        let argument = std::env::args_os().nth(1)?.into_string().ok()?;
+        let id = argument.strip_prefix("--control-center-card=")?;
+        (!id.is_empty() && id.len() <= 64 &&
+            id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+            .then(|| id.to_owned())
+    }
+
     /// Publishes or replaces the card. Re-register to update its values.
     pub fn publish(self) -> Result<()> {
         let Some(card) = self.card else {
