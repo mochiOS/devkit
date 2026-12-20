@@ -118,6 +118,23 @@ fn compiles_checks_signs_and_verifies_through_the_cli() {
 }
 
 #[test]
+fn policy_and_api_limits_have_distinct_types() {
+    let limits = CONSTRAINTS.replace(
+        "if (status != Ok)",
+        "if (status == ApiLimitExceeded) return PolicyLimitExceeded;\n    if (status != Ok)",
+    );
+    artifact(IDL, OPERATIONS, &limits).unwrap();
+
+    let wrong_result = limits.replace("return PolicyLimitExceeded;", "return ApiLimitExceeded;");
+    assert!(artifact(IDL, OPERATIONS, &wrong_result).is_err());
+    let wrong_status = limits.replace(
+        "status == ApiLimitExceeded",
+        "status == PolicyLimitExceeded",
+    );
+    assert!(artifact(IDL, OPERATIONS, &wrong_status).is_err());
+}
+
+#[test]
 fn output_is_deterministic_and_tracks_policy_changes() {
     let idl = [source("policy.idl", IDL)];
     let check = |sources: &[Source<'_>]| compile("::example", "1.2.3", &idl, sources).unwrap();
@@ -178,7 +195,7 @@ fn rejects_unsupported_or_unverified_source_before_writing_an_eam() {
         ),
         (
             IDL.to_owned(),
-            format!("#define EA_POLICY_REJECT EA_POLICY_PASS\n{OPERATIONS}"),
+            format!("#define Reject Pass\n{OPERATIONS}"),
             CONSTRAINTS.to_owned(),
         ),
         (

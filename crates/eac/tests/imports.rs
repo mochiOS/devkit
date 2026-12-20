@@ -165,11 +165,7 @@ fn compiles_signs_and_verifies_pinned_imports_through_the_cli() {
 fn rejects_a_different_payload_at_the_same_name_and_version() {
     let key = SigningKey::from_bytes(&[2; 32]);
     let original = provider("2.0.0", CONTRACT_C, &key);
-    let changed = provider(
-        "2.0.0",
-        &CONTRACT_C.replace("EA_POLICY_PASS", "EA_POLICY_REJECT"),
-        &key,
-    );
+    let changed = provider("2.0.0", &CONTRACT_C.replace("Pass", "Reject"), &key);
     let output = sign(&consumer(&[&original]).unwrap(), &key).unwrap();
     assert!(
         verify_with_imports(&output, key.verifying_key().as_bytes(), &[&changed])
@@ -221,7 +217,7 @@ fn links_transitive_dependencies_deterministically() {
             };
         };
     "#;
-    let relay_c = "ea_policy_result_t ea_relay_Rules_loaded_invariant(const ea_state_t *state) { return EA_POLICY_PASS; }";
+    let relay_c = "ea_policy_result_t ea_relay_Rules_loaded_invariant(const ea_state_t *state) { return Pass; }";
     let relay = build("::relay", "1.0.0", relay_idl, relay_c, &[&contract]).unwrap();
     let first = consumer(&[&relay, &contract]).unwrap();
     assert_eq!(first, consumer(&[&contract, &relay]).unwrap());

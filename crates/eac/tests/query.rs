@@ -53,7 +53,7 @@ fn requires_typed_query_outputs_and_valid_positive_budgets() {
         C.replace("uint64_t *value", "const uint64_t *value"),
         C.replace(
             "out->reading.amount = count;",
-            "out->reading.amount = EA_POLICY_PASS;",
+            "out->reading.amount = Pass;",
         ),
         C.replace(
             "out->reading.amount = count;",
@@ -91,12 +91,12 @@ fn checks_output_initialization_on_every_success_path() {
 
     let early_failure = C.replace(
         "*value = request->threshold;",
-        "if (!request->enabled) return EA_POLICY_REJECT; else *value = request->threshold;",
+        "if (!request->enabled) return Reject; else *value = request->threshold;",
     );
     query(IDL, &early_failure).unwrap();
     let inverse = C.replace(
         "*value = request->threshold;",
-        "if (request->enabled) *value = request->threshold; else return EA_POLICY_REJECT;",
+        "if (request->enabled) *value = request->threshold; else return Reject;",
     );
     query(IDL, &inverse).unwrap();
 }

@@ -542,7 +542,9 @@ impl Compiler<'_, '_> {
             let value = self.expression(1, 0)?;
             self.tokens.expect(";")?;
             if value.ty != POLICY {
-                return Err(self.tokens.error("policy must return an EA_POLICY_* value"));
+                return Err(self
+                    .tokens
+                    .error("policy must return an ea_policy_result_t value"));
             }
             if let Some(output) = &self.output {
                 let explicit_failure =
@@ -1136,14 +1138,31 @@ fn constant<'a>(schema: &'a Schema, name: &str) -> Option<(&'a str, Literal)> {
     }
     for (ty, descriptor) in &schema.types {
         if let Type::Enum(entries) = descriptor {
-            let prefix = match ty.as_str() {
-                POLICY | STATUS => "EA".into(),
-                MODE => "EA_AUTH".into(),
-                _ => idl::c_prefix(ty),
+            // C spellings are independent of the enum names stored in EAMs.
+            let member = match ty.as_str() {
+                POLICY => match name {
+                    "Pass" => Some("POLICY_PASS"),
+                    "Reject" => Some("POLICY_REJECT"),
+                    "Error" => Some("POLICY_ERROR"),
+                    "PolicyLimitExceeded" => Some("POLICY_LIMIT_EXCEEDED"),
+                    _ => None,
+                },
+                STATUS => match name {
+                    "Ok" => Some("API_OK"),
+                    "ApiLimitExceeded" => Some("API_LIMIT_EXCEEDED"),
+                    "EA_API_NOT_FOUND"
+                    | "EA_API_INVALID"
+                    | "EA_API_OUT_OF_RANGE"
+                    | "EA_API_ERROR"
+                    | "EA_API_UNRESOLVED_RESOURCE" => name.strip_prefix("EA_"),
+                    _ => None,
+                },
+                MODE => name.strip_prefix("EA_AUTH_"),
+                _ => name
+                    .strip_prefix(&idl::c_prefix(ty))
+                    .and_then(|s| s.strip_prefix('_')),
             };
-            if let Some(member) = name
-                .strip_prefix(&prefix)
-                .and_then(|name| name.strip_prefix('_'))
+            if let Some(member) = member
                 && let Some((_, value)) = entries.iter().find(|(variant, _)| member == variant)
             {
                 return Some((ty, Literal::Unsigned((*value).into())));

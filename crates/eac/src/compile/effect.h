@@ -20,11 +20,11 @@ typedef struct { ea_object_ref_t scope; uint64_t serial; } ea_request_key_t;
 typedef uint32_t ea_request_mode_t;
 enum { EA_AUTH_SELF = 0, EA_AUTH_DELEGATED = 1 };
 typedef uint32_t ea_policy_result_t;
-enum { EA_POLICY_PASS, EA_POLICY_REJECT, EA_POLICY_ERROR, EA_POLICY_LIMIT_EXCEEDED };
+enum { Pass, Reject, Error, PolicyLimitExceeded };
 typedef uint32_t ea_api_status_t;
 enum {
-    EA_API_OK, EA_API_NOT_FOUND, EA_API_INVALID, EA_API_OUT_OF_RANGE,
-    EA_API_ERROR, EA_API_LIMIT_EXCEEDED, EA_API_UNRESOLVED_RESOURCE
+    Ok, EA_API_NOT_FOUND, EA_API_INVALID, EA_API_OUT_OF_RANGE,
+    EA_API_ERROR, ApiLimitExceeded, EA_API_UNRESOLVED_RESOURCE
 };
 typedef uint32_t ea_call_status_t;
 enum { EA_CALL_RESPONSE, EA_CALL_NO_RESULT };

@@ -81,7 +81,7 @@ fn requires_the_transition_role_declared_writes_and_exact_target_types() {
 
     let wrong_role = C.replace(
         "if (request->active)",
-        "if (ea_inventory_Item_destroy(ctx, request->target) != EA_API_OK)",
+        "if (ea_inventory_Item_destroy(ctx, request->target) != Ok)",
     );
     assert!(
         inventory(IDL, &wrong_role)
@@ -155,15 +155,15 @@ fn can_pin_a_foreign_object_and_its_reference_in_a_transition() {
     let c = r#"
         ea_policy_result_t ea_maintenance_Operations_retire_authorize(
             const ea_context_t *ctx, const ea_maintenance_Request_t *request) {
-            return EA_POLICY_PASS;
+            return Pass;
         }
 
         ea_policy_result_t ea_maintenance_Operations_retire_transition(
             const ea_context_t *ctx, const ea_maintenance_Request_t *request,
             ea_transition_t *transition) {
-            if (ea_inventory_Item_destroy(transition, request->item) != EA_API_OK)
-                return EA_POLICY_ERROR;
-            return EA_POLICY_PASS;
+            if (ea_inventory_Item_destroy(transition, request->item) != Ok)
+                return Error;
+            return Pass;
         }
     "#;
     let key = SigningKey::from_bytes(&[3; 32]);
@@ -176,16 +176,16 @@ fn can_pin_a_foreign_object_and_its_reference_in_a_transition() {
 fn creates_a_typed_object_and_uses_the_reference_only_after_success() {
     let guarded = r#"
     ea_inventory_ItemRef_t created;
-    if (ea_inventory_Item_create(transition, &replacement, &created) != EA_API_OK)
-        return EA_POLICY_ERROR;
-    if (ea_inventory_Item_update(transition, created, &replacement) != EA_API_OK)"#;
+    if (ea_inventory_Item_create(transition, &replacement, &created) != Ok)
+        return Error;
+    if (ea_inventory_Item_update(transition, created, &replacement) != Ok)"#;
     let policy = C
         .replace(
             "    const ea_inventory_ItemRef_t ref = request->target;\n",
             "",
         )
         .replace(
-            "    if (ea_inventory_Item_update(transition, ref, &replacement) != EA_API_OK)",
+            "    if (ea_inventory_Item_update(transition, ref, &replacement) != Ok)",
             guarded,
         );
     let artifact = inventory(IDL, &policy).unwrap();
@@ -199,8 +199,8 @@ fn creates_a_typed_object_and_uses_the_reference_only_after_success() {
     verify(&signed, key.verifying_key().as_bytes()).unwrap();
 
     let wrong_branch = policy.replace(
-        "create(transition, &replacement, &created) != EA_API_OK",
-        "create(transition, &replacement, &created) == EA_API_OK",
+        "create(transition, &replacement, &created) != Ok",
+        "create(transition, &replacement, &created) == Ok",
     );
     assert!(
         inventory(IDL, &wrong_branch)
@@ -210,7 +210,7 @@ fn creates_a_typed_object_and_uses_the_reference_only_after_success() {
     );
 
     let ignored_status = policy.replace(
-        "    if (ea_inventory_Item_create(transition, &replacement, &created) != EA_API_OK)\n        return EA_POLICY_ERROR;",
+        "    if (ea_inventory_Item_create(transition, &replacement, &created) != Ok)\n        return Error;",
         "    ea_api_status_t status = ea_inventory_Item_create(transition, &replacement, &created);",
     );
     assert!(
@@ -238,24 +238,24 @@ fn compiles_declared_object_reads_with_typed_outputs() {
         "        @ea::writes(\"::inventory::Item\")",
         "        @ea::writes(\"::inventory::Item\")\n        @ea::reads(\"::inventory::Item\")",
     );
-    let anchor = "    if (request->flags > 5u)\n        return EA_POLICY_REJECT;";
+    let anchor = "    if (request->flags > 5u)\n        return Reject;";
     let reads = r#"
     uint64_t size = 0;
-    if (ea_inventory_Item_count(ea_context_before(ctx), &size) != EA_API_OK)
-        return EA_POLICY_ERROR;
+    if (ea_inventory_Item_count(ea_context_before(ctx), &size) != Ok)
+        return Error;
     if (size == 0u)
-        return EA_POLICY_REJECT;
+        return Reject;
     ea_inventory_ItemRef_t selected;
-    if (ea_inventory_Item_ref_at(ea_context_before(ctx), 0u, &selected) != EA_API_OK)
-        return EA_POLICY_ERROR;
+    if (ea_inventory_Item_ref_at(ea_context_before(ctx), 0u, &selected) != Ok)
+        return Error;
     bool exists = false;
-    if (ea_inventory_Item_exists(ea_context_before(ctx), selected, &exists) != EA_API_OK)
-        return EA_POLICY_ERROR;
+    if (ea_inventory_Item_exists(ea_context_before(ctx), selected, &exists) != Ok)
+        return Error;
     ea_inventory_Item_t item = { 0u, { false, 0u } };
-    if (ea_inventory_Item_read(ea_context_before(ctx), selected, &item) != EA_API_OK)
-        return EA_POLICY_ERROR;
+    if (ea_inventory_Item_read(ea_context_before(ctx), selected, &item) != Ok)
+        return Error;
     if (!exists || item.value < request->value)
-        return EA_POLICY_REJECT;"#;
+        return Reject;"#;
     let policy = C.replace(anchor, reads);
     let artifact = inventory(&idl, &policy).unwrap();
     for host in 10..=13 {
