@@ -22,7 +22,8 @@ const MAX_EXPANDED: u64 = 8 * 1024 * 1024 * 1024;
 pub enum SdkCommand {
     /// Install a published version without replacing other installed versions.
     Install {
-        /// SDK version, for example 27.0-dp.1-shared.2 (without the sdk- tag prefix).
+        /// Exact SDK version or latest compatible release.
+        #[arg(default_value = "latest")]
         version: String,
         /// Read the archive, JSON manifest and SHA256SUMS from a local directory.
         #[arg(long = "from", value_name = "DIRECTORY")]
@@ -31,8 +32,9 @@ pub enum SdkCommand {
         #[arg(long)]
         default: bool,
     },
-    /// Install an explicit new version and select it, keeping previous versions for rollback.
+    /// Install a new version and select it, keeping previous versions for rollback.
     Update {
+        #[arg(default_value = "latest")]
         version: String,
         #[arg(long = "from", value_name = "DIRECTORY")]
         from: Option<PathBuf>,
@@ -132,9 +134,9 @@ pub fn run(command: SdkCommand) -> Result<()> {
 
 fn install(store: &store::Store, version: &str, from: Option<&Path>, select: bool) -> Result<()> {
     supported_host()?;
-    version_check(version)?;
+    let (resolved, source) = source::resolve(version, from)?;
+    let version = resolved.as_str();
     eprintln!("Fetching C/C++ SDK {version}...");
-    let source = source::Source::load(version, from)?;
     let stage = store.stage()?;
     let archive = stage.path().join("download.tar.gz");
     source.download_archive(&archive)?;

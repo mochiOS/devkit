@@ -74,7 +74,8 @@ class PackageStage(unittest.TestCase):
 
     def test_source_and_font_pins_are_immutable(self):
         lock = json.loads((HERE / 'sources.lock.json').read_text())
-        self.assertEqual(lock['sdk']['version'], '27.0-dp.1-shared.8')
+        self.assertEqual(lock['sdk']['version'], '27.0-dp.1-shared.12')
+        self.assertEqual(lock['sdk']['sha256'], '2d11dd990cc62468f26a612e397459df0b99841161060022d6d646525f30025e')
         for source in lock['sources'].values():
             self.assertRegex(source['revision'], r'^[0-9a-f]{40}$')
         for digest in lock['fonts'].values():

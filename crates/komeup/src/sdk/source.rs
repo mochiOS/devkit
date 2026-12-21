@@ -40,6 +40,90 @@ pub(super) struct Source {
     location: Location,
 }
 
+fn client() -> Result<Client> {
+    Ok(Client::builder()
+        .user_agent("komeup/0.1.0")
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()?)
+}
+
+// Stable releases follow previews of the same OS version.
+fn version_key(version: &str) -> Option<(Vec<u64>, (bool, u64), u64)> {
+    let (os, shared) = version.split_once("-shared.")?;
+    let (base, preview) = match os.split_once("-dp.") {
+        Some((base, dp)) => (base, (false, dp.parse().ok()?)),
+        None => (os, (true, 0)),
+    };
+    let numbers = base
+        .split('.')
+        .map(str::parse)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    Some((numbers, preview, shared.parse().ok()?))
+}
+
+fn candidate(release: &Release) -> Option<&str> {
+    let version = release.tag_name.strip_prefix("sdk-")?;
+    let archive = format!("x86_64-mochios-sdk-{version}.tar.gz");
+    (!release.draft
+        && [archive.as_str(), &format!("{archive}.json"), "SHA256SUMS"]
+            .iter()
+            .all(|name| release.assets.iter().any(|asset| asset.name == *name)))
+    .then_some(version)
+}
+
+fn published_versions() -> Result<Vec<String>> {
+    let client = client()?;
+    let mut versions = Vec::new();
+    for page in 1..=50 {
+        let response = client
+            .get(format!(
+                "https://api.github.com/repos/mochiOS/devkit/releases?per_page=30&page={page}"
+            ))
+            .send()?
+            .error_for_status()?;
+        let more = response
+            .headers()
+            .get(reqwest::header::LINK)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("rel=\"next\""));
+        let releases: Vec<Release> = serde_json::from_slice(&bounded(response, MAX_METADATA)?)?;
+        for version in releases.iter().filter_map(candidate) {
+            if let Some(key) = version_key(version) {
+                versions.push((key, version.to_owned()));
+            }
+        }
+        if !more {
+            versions.sort_unstable_by(|a, b| b.cmp(a));
+            return Ok(versions.into_iter().map(|(_, v)| v).collect());
+        }
+    }
+    bail!("SDK release list exceeds the page limit; specify an exact version")
+}
+
+pub(super) fn resolve(version: &str, local: Option<&Path>) -> Result<(String, Source)> {
+    if version != "latest" {
+        return Ok((version.to_owned(), Source::load(version, local)?));
+    }
+    if local.is_some() {
+        bail!("Specify an exact SDK version with --from");
+    }
+    for v in published_versions()? {
+        let source = Source::load(&v, None)?;
+        let info: super::SdkInfo = serde_json::from_value(source.manifest.sdk.clone())?;
+        if info.version != v || info.format != 1 {
+            bail!("Invalid SDK release identity for {v}");
+        }
+        if info.host == super::HOST && info.target == super::TARGET && info.abi == super::ABI {
+            return Ok((v, source));
+        }
+    }
+    bail!("No compatible shared SDK release found for {}", super::HOST)
+}
+
 impl Source {
     /// Resolve an exact SDK version, validate its metadata/checksums, and never use AppCore's latest release.
     pub fn load(version: &str, local: Option<&Path>) -> Result<Self> {
@@ -54,13 +138,7 @@ impl Source {
                 Location::Local(directory.join(&name)),
             )
         } else {
-            let client = Client::builder()
-                .user_agent("komeup/0.1.0")
-                .https_only(true)
-                .connect_timeout(Duration::from_secs(30))
-                .timeout(Duration::from_secs(300))
-                .redirect(reqwest::redirect::Policy::limited(5))
-                .build()?;
+            let client = client()?;
             let tag = format!("sdk-{version}");
             let response = client
                 .get(format!(
@@ -251,5 +329,47 @@ mod tests {
             )
             .is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod latest_tests {
+    use super::*;
+
+    #[test]
+    fn orders_numeric_sdk_revisions_and_previews() {
+        let key = |v: &str| version_key(v).unwrap();
+        assert!(key("27.0-dp.1-shared.12") > key("27.0-dp.1-shared.9"));
+        assert!(key("27.0-dp.10-shared.1") > key("27.0-dp.2-shared.12"));
+        assert!(key("27.0-shared.1") > key("27.0-dp.10-shared.1"));
+        assert!(version_key("latest").is_none());
+        assert!(version_key("27.0-dp.1-shared.x").is_none());
+    }
+
+    #[test]
+    fn ignores_drafts_unrelated_and_incomplete_assets() {
+        let mut release = Release {
+            tag_name: "sdk-27.0-dp.1-shared.12".into(),
+            draft: false,
+            assets: vec![],
+        };
+        for name in [
+            "SHA256SUMS",
+            "x86_64-mochios-sdk-27.0-dp.1-shared.12.tar.gz",
+            "x86_64-mochios-sdk-27.0-dp.1-shared.12.tar.gz.json",
+        ] {
+            assert!(candidate(&release).is_none());
+            release.assets.push(Asset {
+                name: name.into(),
+                browser_download_url: String::new(),
+                digest: None,
+            });
+        }
+        assert_eq!(candidate(&release), Some("27.0-dp.1-shared.12"));
+        release.draft = true;
+        assert!(candidate(&release).is_none());
+        release.draft = false;
+        release.tag_name = "appcore-27.0".into();
+        assert!(candidate(&release).is_none());
     }
 }

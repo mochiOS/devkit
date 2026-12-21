@@ -407,3 +407,23 @@ fn simultaneous_first_installs_keep_one_valid_default_and_both_versions() {
     assert!(store.selected(Some("27.0-dp.1-shared.1")).is_ok());
     assert!(store.selected(Some("27.0-dp.1-shared.2")).is_ok());
 }
+
+#[test]
+fn install_and_update_default_to_latest() {
+    use clap::Parser;
+    for op in ["install", "update"] {
+        for arg in [None, Some("latest"), Some("27.0-dp.1-shared.12")] {
+            let parsed =
+                crate::cli::Cli::try_parse_from(["komeup", "sdk", op].into_iter().chain(arg))
+                    .unwrap();
+            let crate::cli::Command::Sdk {
+                command: SdkCommand::Install { version, .. } | SdkCommand::Update { version, .. },
+            } = parsed.command
+            else {
+                panic!()
+            };
+            assert_eq!(version, arg.unwrap_or("latest"));
+        }
+    }
+    assert!(source::resolve("latest", Some(Path::new("."))).is_err());
+}

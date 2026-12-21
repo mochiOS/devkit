@@ -4,28 +4,41 @@ komeup manages developer toolchains. Kome compiler commands remain under
 `komeup install`, `update`, `default`, `status`, and `doctor`. C/C++ SDKs have an
 independent `komeup sdk` namespace and do not require an installed Kome compiler.
 
+## Install komeup
+
+From the DevKit root, use the workspace lockfile so Cargo selects the tested
+host dependencies, including when building inside a mochiOS checkout.
+
+```sh
+cargo +stable install --locked --path crates/komeup
+```
+
 ## C/C++ SDK commands
 
 ```sh
-komeup sdk install 27.0-dp.1-shared.2
+komeup sdk install latest
+komeup sdk update
 komeup sdk list
-komeup sdk default 27.0-dp.1-shared.2
+komeup sdk default 27.0-dp.1-shared.12
 komeup sdk path --cmake
-komeup sdk path --version 27.0-dp.1-shared.2 --bin
+komeup sdk path --version 27.0-dp.1-shared.12 --bin
 komeup sdk doctor
 ```
 
 `install` selects the first SDK automatically. Later installations preserve the
 existing default unless `--default` is specified. `komeup sdk update VERSION`
 installs that explicit version and selects it while retaining older versions.
-There is no implicit “latest” lookup: AppCore and C/C++ SDK releases are distinct,
-and SDK prereleases use the `sdk-VERSION` release tag in `mochiOS/devkit`.
+Omitting VERSION on install or update is equivalent to specifying
+`latest`. The resolver compares numeric OS, developer preview and shared
+revision numbers across published SDK releases, including prereleases.
+It checks host, target and ABI compatibility and records the concrete version.
+Use an exact version for reproducible builds and for local installs with `--from`.
 
 For an SDK that has not been published, use the directory containing the three
 build artifacts:
 
 ```sh
-komeup sdk install 27.0-dp.1-shared.2 --from "$HOME/Downloads/shared-sdk"
+komeup sdk install 27.0-dp.1-shared.12 --from "$HOME/Downloads/shared-sdk"
 ```
 
 The directory must contain `x86_64-mochios-sdk-VERSION.tar.gz`, the corresponding

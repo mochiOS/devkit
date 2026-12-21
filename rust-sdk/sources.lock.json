@@ -2,8 +2,8 @@
   "format": 1,
   "rust_toolchain": "nightly-2026-07-16",
   "sdk": {
-    "version": "27.0-dp.1-shared.8",
-    "sha256": "3a4b09efd45d1ced90d5e7ce137dc2cb5e206797847c86dedfc93719b95b3755"
+    "version": "27.0-dp.1-shared.12",
+    "sha256": "2d11dd990cc62468f26a612e397459df0b99841161060022d6d646525f30025e"
   },
   "sources": {
     "user": {
