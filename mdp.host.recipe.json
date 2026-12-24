@@ -2,7 +2,7 @@
   "format": 1,
   "steps": [
     "env CARGO_HOME=\"${CARGO_HOME:-${HOME}/.cargo}\" CARGO_BUILD_JOBS=\"${MMAKE_JOBS}\" cargo build $(CARGO_PATCHES) --release --manifest-path $(PROJECT)/Cargo.toml --package msign --target-dir $(HOST_TOOLS_DIR)",
-    "env CARGO_HOME=\"${CARGO_HOME:-${HOME}/.cargo}\" CARGO_BUILD_JOBS=\"${MMAKE_JOBS}\" cargo build $(CARGO_PATCHES) --release --manifest-path $(PROJECT)/Cargo.toml --package mpack --package eac --target-dir $(HOST_TOOLS_DIR)"
+    "env CARGO_HOME=\"${CARGO_HOME:-${HOME}/.cargo}\" CARGO_BUILD_JOBS=\"${MMAKE_JOBS}\" cargo build $(CARGO_PATCHES) --release --manifest-path $(PROJECT)/Cargo.toml --package mpack --package eac --package development-pki --target-dir $(HOST_TOOLS_DIR)"
   ],
   "package": {
     "name": "devkit-host",
@@ -12,6 +12,12 @@
   },
   "artifact": "out/mdp/devkit-host.tar.mdp",
   "exports": [
+    {
+      "source": "$(HOST_TOOLS_DIR)/release/development-pki",
+      "area": "host-tools",
+      "destination": "development-pki",
+      "mode": 493
+    },
     {
       "source": "$(MSIGN)",
       "area": "host-tools",

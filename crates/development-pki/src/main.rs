@@ -30,6 +30,11 @@ fn main() -> Result<()> {
         args.next()
             .context("usage: development-pki <rotate|refresh> FIXTURE_DIR [UNIX_TIME]")?,
     );
+    if command == "snapshots" {
+        let output = PathBuf::from(args.next().context("snapshots FIXTURE_DIR OUTPUT_DIR")?);
+        if args.next().is_some() { bail!("too many arguments"); }
+        return issue(directory.as_path(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(), Some(&output));
+    }
     let now = match args.next() {
         Some(value) => value
             .to_string_lossy()
@@ -64,6 +69,10 @@ fn rotate(directory: &Path, now: u64) -> Result<()> {
 }
 
 fn refresh(directory: &Path, now: u64) -> Result<()> {
+    issue(directory, now, None)
+}
+
+fn issue(directory: &Path, now: u64, output: Option<&Path>) -> Result<()> {
     // A six-day bucket keeps builds reproducible within the bucket while ensuring
     // the protocol's seven-day revocation maximum never expires in a fresh build.
     let generated_at = now / SIX_DAYS * SIX_DAYS;
@@ -89,7 +98,6 @@ fn refresh(directory: &Path, now: u64) -> Result<()> {
                 not_after: generated_at + TEN_YEARS,
                 allowed_key_usages: vec![
                     "developer-certificate-signing".to_string(),
-                    "development-package-signing".to_string(),
                     "revocation-signing".to_string(),
                 ],
             }],
@@ -110,6 +118,10 @@ fn refresh(directory: &Path, now: u64) -> Result<()> {
         &issuer,
     )?;
 
+    if let Some(dest) = output {
+        write_json(&dest.join("trust-a.json"), &trust)?;
+        return write_json(&dest.join("revocations-a.json"), &revocations);
+    }
     let mut certificate = DeveloperCertificate {
         serial_number: 1,
         issuer_key_id: certificate_key_id(&issuer_public),
