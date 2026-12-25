@@ -15,6 +15,28 @@ pub(super) const I64: &str = "::ea::I64";
 pub(super) const U64: &str = "::ea::U64";
 
 #[derive(Clone, Debug)]
+pub(super) struct ReferenceField {
+    pub owner: bool,
+    pub strong: bool,
+    pub dependency: bool,
+    pub owner_input: bool,
+    pub revoke_owner: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum Protection {
+    Object {
+        lifecycle: u8,
+        references: BTreeMap<usize, ReferenceField>,
+    },
+    Relation {
+        endpoints: [String; 2],
+        strong: bool,
+        dependency: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub(super) enum Type {
     Integer {
         bits: u8,
@@ -24,9 +46,14 @@ pub(super) enum Type {
     Enum(Vec<(String, u32)>),
     Record {
         fields: Vec<(String, String)>,
-        lifecycle: Option<u8>,
+        protection: Option<Protection>,
+    },
+    Array {
+        element: String,
+        length: usize,
     },
     Reference(String),
+    Edge(String),
     Handle(u8),
 }
 
@@ -161,6 +188,33 @@ impl Schema {
         while tokens.peek().kind != Kind::End && !tokens.at("}") {
             let attrs = annotations(tokens)?;
             let declaration = tokens.identifier()?;
+            if declaration == "typedef" {
+                no_annotations(tokens, &attrs)?;
+                let element = tokens.qualified()?;
+                let name = format!("{scope}::{}", tokens.identifier()?);
+                if !valid_qualified(&name) || !member_of(&name, owner) {
+                    return Err(tokens.error("invalid array name or module"));
+                }
+                tokens.expect("[")?;
+                if tokens.peek().kind != Kind::Number {
+                    return Err(tokens.error("expected a fixed array length"));
+                }
+                let length = integer(tokens.peek().text)
+                    .filter(|n| (1..=65536).contains(n))
+                    .ok_or_else(|| tokens.error("expected a positive fixed array length"))?;
+                tokens.next();
+                tokens.expect("]")?;
+                tokens.expect(";")?;
+                self.add_type(
+                    tokens,
+                    name,
+                    Type::Array {
+                        element,
+                        length: length as usize,
+                    },
+                )?;
+                continue;
+            }
             let name = format!("{scope}::{}", tokens.identifier()?);
             if !valid_qualified(&name) {
                 return Err(tokens.error("invalid qualified IDL name"));
@@ -181,8 +235,14 @@ impl Schema {
                 match declaration {
                     "struct" => {
                         let mut fields = Vec::new();
+                        let mut references = BTreeMap::new();
                         let mut names = BTreeSet::new();
                         while !tokens.at("}") {
+                            let field_attrs = annotations(tokens)?;
+                            if !field_attrs.is_empty() {
+                                references
+                                    .insert(fields.len(), reference_field(tokens, &field_attrs)?);
+                            }
                             let kind = tokens.qualified()?;
                             let field = tokens.identifier()?;
                             if reserved_c_name(field) || !names.insert(field.to_ascii_lowercase()) {
@@ -193,7 +253,7 @@ impl Schema {
                             tokens.expect(";")?;
                             fields.push((field.into(), kind));
                         }
-                        let kind = structure(tokens, attrs, fields)?;
+                        let kind = structure(tokens, attrs, fields, references)?;
                         self.add_type(tokens, name, kind)?;
                     }
                     "enum" => {
@@ -230,6 +290,18 @@ impl Schema {
     fn add_type(&mut self, tokens: &Tokens<'_>, name: String, kind: Type) -> Result<()> {
         if self.types.contains_key(&name) {
             return Err(tokens.error("duplicate IDL type"));
+        }
+        // 関係ごとに独立した参照型を作り、他の辺やオブジェクトとの混用を防ぐ。
+        if let Type::Record {
+            protection: Some(Protection::Relation { .. }),
+            ..
+        } = &kind
+        {
+            let reference = format!("{name}Ref");
+            if !valid_qualified(&reference) || self.types.contains_key(&reference) {
+                return Err(tokens.error("invalid or duplicate relation reference name"));
+            }
+            self.types.insert(reference, Type::Edge(name.clone()));
         }
         self.types.insert(name, kind);
         Ok(())
@@ -327,7 +399,7 @@ impl Schema {
                         empty.clone(),
                         Type::Record {
                             fields: Vec::new(),
-                            lifecycle: None,
+                            protection: None,
                         },
                     )?;
                     empty
@@ -424,10 +496,63 @@ impl Schema {
                 continue;
             }
             let kind = imported_type(&name, imports.descriptor(&name, module)?)?;
+            if let Type::Record {
+                protection: Some(Protection::Relation { .. }),
+                ..
+            } = &kind
+            {
+                pending.insert(format!("{name}Ref"));
+            }
             pending.extend(kind.dependencies().cloned());
             self.types.insert(name, kind);
         }
+        // 関係の両端の型だけでは、生成する API の引数となる参照型を解決できない。
+        let endpoints: BTreeSet<_> = self
+            .types
+            .values()
+            .filter_map(|ty| match ty {
+                Type::Record {
+                    protection: Some(Protection::Relation { endpoints, .. }),
+                    ..
+                } => Some(endpoints),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect();
+        if endpoints.is_empty() {
+            return Ok(());
+        }
+
+        for name in imports.names(module) {
+            let descriptor = imports.descriptor(name, module)?;
+            let Ok([tag, target, kind]) = descriptor.fields() else {
+                continue;
+            };
+            if tag.uint()? != 5 || kind.uint()? != 0 {
+                continue;
+            }
+            let target = target.text()?;
+            if endpoints.contains(target)
+                && imports.module_of(target, module) == imports.module_of(name, module)
+            {
+                self.types
+                    .insert(name.to_owned(), Type::Reference(target.to_owned()));
+            }
+        }
         Ok(())
+    }
+
+    pub fn reference_to(&self, target: &str) -> Result<&str> {
+        let mut wrappers = self.types.iter().filter_map(|(name, ty)| {
+            matches!(ty, Type::Reference(object) if object == target).then_some(name.as_str())
+        });
+        match (wrappers.next(), wrappers.next()) {
+            (Some(name), None) => Ok(name),
+            _ => Err(Error::Source(format!(
+                "relation endpoint {target} requires one typed reference wrapper"
+            ))),
+        }
     }
 
     pub fn resolve(&mut self) -> Result<()> {
@@ -443,24 +568,47 @@ impl Schema {
                         *field_type = resolve(&names, name, field_type)?;
                     }
                 }
-                Type::Reference(target) => *target = resolve(&names, name, target)?,
+                Type::Array {
+                    element: target, ..
+                }
+                | Type::Edge(target)
+                | Type::Reference(target) => *target = resolve(&names, name, target)?,
                 _ => {}
             }
         }
         let mut sizes = BTreeMap::new();
         for (name, kind) in &self.types {
-            if let Type::Reference(target) = kind
-                && !matches!(
-                    self.types[target],
-                    Type::Record {
-                        lifecycle: Some(_),
+            if let Type::Edge(target) = kind
+                && (!matches!(
+                    self.types.get(target),
+                    Some(Type::Record {
+                        protection: Some(Protection::Relation { .. }),
                         ..
-                    }
-                )
+                    })
+                ) || name != &format!("{target}Ref"))
             {
-                return Err(Error::Source(format!(
-                    "typed reference {name} must target a protected object"
-                )));
+                return Err(Error::Source(format!("invalid edge reference {name}")));
+            }
+            let targets = match kind {
+                Type::Reference(target) => std::slice::from_ref(target),
+                Type::Record {
+                    protection: Some(Protection::Relation { endpoints, .. }),
+                    ..
+                } => endpoints.as_slice(),
+                _ => &[],
+            };
+            for target in targets {
+                if !matches!(
+                    self.types.get(target),
+                    Some(Type::Record {
+                        protection: Some(Protection::Object { .. }),
+                        ..
+                    })
+                ) {
+                    return Err(Error::Source(format!(
+                        "{name} must target a protected object: {target}"
+                    )));
+                }
             }
             if !matches!(kind, Type::Handle(_)) {
                 self.value_bound(name, &mut sizes, &mut BTreeSet::new(), 0)?;
@@ -471,7 +619,7 @@ impl Schema {
                 if !matches!(
                     self.types.get(name),
                     Some(Type::Record {
-                        lifecycle: Some(_),
+                        protection: Some(_),
                         ..
                     })
                 ) {
@@ -489,7 +637,7 @@ impl Schema {
             if !matches!(
                 self.types.get(&operation.request),
                 Some(Type::Record {
-                    lifecycle: None,
+                    protection: None,
                     ..
                 })
             ) {
@@ -505,7 +653,7 @@ impl Schema {
                     self.types[&query.value],
                     Type::Handle(_)
                         | Type::Record {
-                            lifecycle: Some(_),
+                            protection: Some(_),
                             ..
                         }
                 ) {
@@ -525,7 +673,7 @@ impl Schema {
                             ("policy".into(), POLICY.into()),
                             ("value".into(), query.value.clone()),
                         ],
-                        lifecycle: None,
+                        protection: None,
                     },
                 ));
             }
@@ -537,7 +685,7 @@ impl Schema {
                     Role::ResourceConstraint => matches!(
                         self.types.get(target),
                         Some(Type::Record {
-                            lifecycle: Some(_),
+                            protection: Some(_),
                             ..
                         })
                     ),
@@ -591,14 +739,32 @@ impl Schema {
             Type::Integer { bits, .. } => (usize::from(*bits) / 8 + 1, 1, false),
             Type::Bool => (1, 1, false),
             Type::Enum(_) => (5, 1, false),
-            Type::Reference(_) => (19, 2, true),
-            Type::Record { fields, lifecycle } => {
+            Type::Reference(_) | Type::Edge(_) => (19, 2, true),
+            Type::Array { element, length } => {
+                if matches!(
+                    self.types[element],
+                    Type::Record {
+                        protection: Some(_),
+                        ..
+                    }
+                ) {
+                    return Err(Error::Source(format!("protected array element {element}")));
+                }
+                let item = self.value_bound(element, sizes, open, depth + 1)?;
+                let bytes = item
+                    .bytes
+                    .checked_mul(*length)
+                    .filter(|n| *n <= 65536 - 9)
+                    .ok_or(Error::Limit)?;
+                (bytes + 9, item.depth + 1, item.references)
+            }
+            Type::Record { fields, protection } => {
                 let (mut bytes, mut depth_needed, mut references) = (9, 1, false);
-                for (_, kind) in fields {
+                for (index, (_, kind)) in fields.iter().enumerate() {
                     if matches!(
                         self.types[kind],
                         Type::Record {
-                            lifecycle: Some(_),
+                            protection: Some(_),
                             ..
                         }
                     ) {
@@ -609,15 +775,20 @@ impl Schema {
                     let field = self.value_bound(kind, sizes, open, depth + 1)?;
                     bytes += field.bytes;
                     depth_needed = depth_needed.max(1 + field.depth);
+                    let annotated = matches!(protection, Some(Protection::Object { references, .. })
+                        if references.contains_key(&index));
+                    if protection.is_some()
+                        && (annotated != field.references
+                            || (annotated && !matches!(self.types[kind], Type::Reference(_))))
+                    {
+                        return Err(Error::Source(format!(
+                            "{name}: protected attributes cannot contain references except direct object references with matching reference_field metadata"
+                        )));
+                    }
                     references |= field.references;
                     if bytes > 65536 {
                         return Err(Error::Limit);
                     }
-                }
-                if lifecycle.is_some() && references {
-                    return Err(Error::Source(format!(
-                        "{name}: protected attributes cannot contain references without reference_field support"
-                    )));
                 }
                 (bytes, depth_needed, references)
             }
@@ -722,10 +893,25 @@ impl Type {
     fn dependencies(&self) -> impl Iterator<Item = &String> {
         let (fields, target) = match self {
             Self::Record { fields, .. } => (fields.as_slice(), None),
-            Self::Reference(target) => (&[][..], Some(target)),
+            Self::Array {
+                element: target, ..
+            }
+            | Self::Edge(target)
+            | Self::Reference(target) => (&[][..], Some(target)),
             _ => (&[][..], None),
         };
-        fields.iter().map(|(_, kind)| kind).chain(target)
+        let endpoints = match self {
+            Self::Record {
+                protection: Some(Protection::Relation { endpoints, .. }),
+                ..
+            } => endpoints.as_slice(),
+            _ => &[],
+        };
+        fields
+            .iter()
+            .map(|(_, kind)| kind)
+            .chain(target)
+            .chain(endpoints)
     }
 }
 
@@ -733,7 +919,11 @@ fn structure(
     tokens: &Tokens<'_>,
     attrs: Vec<Annotation>,
     fields: Vec<(String, String)>,
+    references: BTreeMap<usize, ReferenceField>,
 ) -> Result<Type> {
+    if !references.is_empty() && !attrs.iter().any(|(name, _)| name == "object_type") {
+        return Err(tokens.error("reference_field requires a protected object"));
+    }
     if let [(annotation, args)] = attrs.as_slice()
         && annotation == "reference"
     {
@@ -747,8 +937,15 @@ fn structure(
         }
         return Ok(Type::Reference(target.into()));
     }
-    let lifecycle = lifecycle(tokens, attrs)?;
-    Ok(Type::Record { fields, lifecycle })
+    let protection = if attrs.iter().any(|(name, _)| name == "relation") {
+        Some(relation(tokens, attrs)?)
+    } else {
+        lifecycle(tokens, attrs)?.map(|lifecycle| Protection::Object {
+            lifecycle,
+            references,
+        })
+    };
+    Ok(Type::Record { fields, protection })
 }
 
 fn imported_type(name: &str, descriptor: Array<'_>) -> Result<Type> {
@@ -778,8 +975,22 @@ fn imported_type(name: &str, descriptor: Array<'_>) -> Result<Type> {
                 .collect::<Result<_>>()?;
             Ok(Type::Enum(entries))
         }
+        4 => {
+            let [_, element, length] = descriptor.fields()?;
+            let length = length.uint()?;
+            if !(1..=65536).contains(&length) {
+                return Err(Error::Limit);
+            }
+            Ok(Type::Array {
+                element: element.text()?.to_owned(),
+                length: length as usize,
+            })
+        }
         5 => {
             let [_, target, kind] = descriptor.fields()?;
+            if kind.uint()? == 2 {
+                return Ok(Type::Edge(target.text()?.to_owned()));
+            }
             if kind.uint()? != 0 {
                 return Err(Error::Source(format!(
                     "only imported object references are supported in {name}"
@@ -787,18 +998,43 @@ fn imported_type(name: &str, descriptor: Array<'_>) -> Result<Type> {
             }
             Ok(Type::Reference(target.text()?.to_owned()))
         }
-        3 | 6 => {
-            let (fields, lifecycle) = if tag == 3 {
+        3 | 6 | 7 => {
+            let (fields, protection) = if tag == 3 {
                 let [_, fields] = descriptor.fields()?;
                 (fields, None)
+            } else if tag == 7 {
+                let [_, fields, source, target, retention, dependency] = descriptor.fields()?;
+                let endpoints = [source.text()?.to_owned(), target.text()?.to_owned()];
+                (
+                    fields,
+                    Some(Protection::Relation {
+                        endpoints,
+                        strong: retention.uint()? == 1,
+                        dependency: dependency.boolean()?,
+                    }),
+                )
             } else {
                 let [_, fields, lifecycle, references] = descriptor.fields()?;
-                if references.array()?.len() != 0 {
-                    return Err(Error::Source(format!(
-                        "imported reference fields are unsupported in {name}"
-                    )));
+                let mut metadata = BTreeMap::new();
+                for value in references.array()?.values() {
+                    let [index, role, retention, dependency, authority, revocation] =
+                        value?.array()?.fields()?;
+                    let entry = ReferenceField {
+                        owner: role.uint()? == 1,
+                        strong: retention.uint()? == 1,
+                        dependency: dependency.boolean()?,
+                        owner_input: authority.uint()? == 1,
+                        revoke_owner: revocation.uint()? == 1,
+                    };
+                    metadata.insert(index.uint()? as usize, entry);
                 }
-                (fields, Some(lifecycle.uint()? as u8))
+                (
+                    fields,
+                    Some(Protection::Object {
+                        lifecycle: lifecycle.uint()? as u8,
+                        references: metadata,
+                    }),
+                )
             };
             let fields = fields
                 .array()?
@@ -814,7 +1050,7 @@ fn imported_type(name: &str, descriptor: Array<'_>) -> Result<Type> {
                     Ok((name.to_owned(), kind.text()?.to_owned()))
                 })
                 .collect::<Result<_>>()?;
-            Ok(Type::Record { fields, lifecycle })
+            Ok(Type::Record { fields, protection })
         }
         _ => Err(Error::Source(format!(
             "unsupported imported EAM type {name} (descriptor {tag})"
@@ -867,7 +1103,9 @@ pub(super) fn c_type(schema: &Schema, name: &str) -> String {
             MODE => "ea_request_mode_t".into(),
             _ => format!("{}_t", c_prefix(name)),
         },
-        Type::Record { .. } | Type::Reference(_) => format!("{}_t", c_prefix(name)),
+        Type::Array { .. } | Type::Record { .. } | Type::Reference(_) | Type::Edge(_) => {
+            format!("{}_t", c_prefix(name))
+        }
         Type::Handle(_) => unreachable!("handle has no Query output type"),
     }
 }
@@ -995,6 +1233,45 @@ fn no_annotations(tokens: &Tokens<'_>, attrs: &[Annotation]) -> Result<()> {
     }
 }
 
+fn reference_field(tokens: &Tokens<'_>, attrs: &[Annotation]) -> Result<ReferenceField> {
+    let [(name, args)] = attrs else {
+        return Err(tokens.error("expected one reference_field annotation"));
+    };
+    if name != "reference_field" || args.len() != 5 {
+        return Err(tokens.error("reference_field requires all five named arguments"));
+    }
+
+    let value = |key: &str| {
+        args.iter()
+            .find(|arg| arg.key.as_deref() == Some(key) && arg.kind == Kind::Name)
+            .map(|arg| arg.value.as_str())
+            .ok_or_else(|| tokens.error(&format!("missing reference_field argument {key}")))
+    };
+    let choice = |key, zero, one| {
+        let item = value(key)?;
+        if core_spelling(item, zero) {
+            return Ok(false);
+        }
+        if core_spelling(item, one) {
+            return Ok(true);
+        }
+        Err(tokens.error(&format!("invalid reference_field argument {key}")))
+    };
+    let dependency = match value("has_dependency")? {
+        "TRUE" => true,
+        "FALSE" => false,
+        _ => return Err(tokens.error("has_dependency must be TRUE or FALSE")),
+    };
+
+    Ok(ReferenceField {
+        owner: choice("role", "REF_ROLE_ASSOCIATION", "REF_ROLE_OWNER")?,
+        strong: choice("retention", "REF_RETENTION_WEAK", "REF_RETENTION_STRONG")?,
+        dependency,
+        owner_input: choice("authority", "REF_AUTH_NONE", "REF_AUTH_OWNER_INPUT")?,
+        revoke_owner: choice("revocation", "REF_REVOKE_NONE", "REF_REVOKE_OWNER_BINDING")?,
+    })
+}
+
 fn lifecycle(tokens: &Tokens<'_>, attrs: Vec<Annotation>) -> Result<Option<u8>> {
     let mut object = false;
     let mut lifecycle = None;
@@ -1018,4 +1295,41 @@ fn lifecycle(tokens: &Tokens<'_>, attrs: Vec<Annotation>) -> Result<Option<u8>> 
         (false, None) | (true, Some(_)) => Ok(lifecycle),
         _ => Err(tokens.error("protected object must declare its lifecycle")),
     }
+}
+
+fn relation(tokens: &Tokens<'_>, attrs: Vec<Annotation>) -> Result<Protection> {
+    let mut endpoints = None;
+    let mut strong = None;
+    let mut dependency = false;
+
+    for (name, args) in attrs {
+        match name.as_str() {
+            "relation" if endpoints.is_none() && args.len() == 2 => {
+                let endpoint = |key: &str| {
+                    args.iter()
+                        .find(|arg| arg.key.as_deref() == Some(key) && arg.kind == Kind::String)
+                        .filter(|arg| valid_qualified(&arg.value))
+                        .map(|arg| arg.value.clone())
+                        .ok_or_else(|| tokens.error("expected fully qualified source and target"))
+                };
+                endpoints = Some([endpoint("source")?, endpoint("target")?]);
+            }
+            "dependency" if args.is_empty() && !dependency => dependency = true,
+            "retention" if strong.is_none() => {
+                let value = arg(tokens, &args, "value", Kind::Name)?;
+                strong = Some(match value {
+                    v if core_spelling(v, "REF_RETENTION_STRONG") => true,
+                    v if core_spelling(v, "REF_RETENTION_WEAK") => false,
+                    _ => return Err(tokens.error("invalid relation retention")),
+                });
+            }
+            _ => return Err(tokens.error("invalid or repeated relation annotation")),
+        }
+    }
+
+    Ok(Protection::Relation {
+        endpoints: endpoints.ok_or_else(|| tokens.error("missing relation endpoints"))?,
+        strong: strong.unwrap_or(false),
+        dependency,
+    })
 }

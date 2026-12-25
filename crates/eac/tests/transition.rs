@@ -306,3 +306,71 @@ fn compiles_declared_object_reads_with_typed_outputs() {
             .contains("mutable output of the declared type")
     );
 }
+
+const OWNER: &str = r#"
+    @ea::reference_field(
+        role = ea::REF_ROLE_OWNER,
+        retention = ea::REF_RETENTION_STRONG,
+        has_dependency = FALSE,
+        authority = ea::REF_AUTH_OWNER_INPUT,
+        revocation = ea::REF_REVOKE_OWNER_BINDING)
+    OtherRef owner;"#;
+
+#[test]
+fn reference_fields_are_signed_and_preserved_across_imports() {
+    let idl = IDL.replace("struct Item {", &format!("struct Item {{ {OWNER}"));
+    let c = C.replace(
+        "request->value, {request->active",
+        "request->other, request->value, {request->active",
+    );
+    let module = inventory(&idl, &c).unwrap();
+    assert!(
+        module
+            .windows(8)
+            .any(|w| w == [0x81, 0x86, 0, 1, 1, 0xf4, 1, 1])
+    );
+    let different = inventory(&idl.replace("FALSE", "TRUE"), &c).unwrap();
+    assert_ne!(&module[24..56], &different[24..56]);
+    let key = SigningKey::from_bytes(&[5; 32]);
+    let signed = sign(&module, &key).unwrap();
+    verify(&signed, key.verifying_key().as_bytes()).unwrap();
+
+    let consumer = r#"module reader {
+        interface Ops {
+            @ea::invariant
+            @ea::reads("::inventory::Item")
+            ea::PolicyResult active();
+        };
+    };"#;
+    let policy = r#"ea_policy_result_t ea_reader_Ops_active_invariant(const ea_state_t *state)
+    {
+        uint64_t count = 0u;
+        if (ea_inventory_Item_count(state, &count) != Ok)
+            return Error;
+        return Pass;
+    }"#;
+    let linked = build("::reader", consumer, policy, &[&signed]).unwrap();
+    assert!(
+        linked
+            .windows(8)
+            .any(|w| w == [0x81, 0x86, 0, 1, 1, 0xf4, 1, 1])
+    );
+}
+
+#[test]
+fn rejects_invalid_reference_field_metadata() {
+    for invalid in [
+        OWNER.replace("OtherRef owner", "uint64 owner"),
+        OWNER.replace("role =", "authority ="),
+        OWNER.replace("FALSE", "1"),
+        OWNER.replace("REF_ROLE_OWNER", "REF_AUTH_NONE"),
+        OWNER.replace("REF_REVOKE_OWNER_BINDING", "UNKNOWN"),
+        "OtherRef owner;".into(),
+    ] {
+        let idl = IDL.replace("struct Other {", &format!("struct Other {{ {invalid}"));
+        assert!(inventory(&idl, C).is_err(), "{invalid}");
+    }
+
+    let plain = IDL.replace("struct Request {", &format!("struct Request {{ {OWNER}"));
+    assert!(inventory(&plain, C).is_err());
+}

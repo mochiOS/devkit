@@ -235,3 +235,183 @@ fn rejects_unsupported_or_unverified_source_before_writing_an_eam() {
     assert_eq!(output.status.code(), Some(1));
     assert!(!dir.join("failed.eam").exists());
 }
+
+#[test]
+fn invariant_calls_are_bounded_and_acyclic() {
+    let chain = |length: usize, last: &str| {
+        let mut idl = String::from("module boot { interface Rules {");
+        let mut body = String::from("#include <effect.h>\n");
+        for index in 0..length {
+            idl.push_str(&format!("@ea::invariant ea::PolicyResult check{index}();"));
+            let result = if index == 0 {
+                last.to_owned()
+            } else {
+                format!("ea_boot_Rules_check{}_invariant(state)", index - 1)
+            };
+            body.push_str(&format!(
+                "ea_policy_result_t ea_boot_Rules_check{index}_invariant(const ea_state_t *state) {{ return {result}; }}\n"
+            ));
+        }
+        idl.push_str("}; };");
+        compile(
+            "::boot",
+            "1.0.0",
+            &[source("boot.idl", &idl)],
+            &[source("boot.c", &body)],
+        )
+    };
+
+    chain(32, "Pass").unwrap();
+    assert!(chain(33, "Pass").is_err());
+    assert!(chain(1, "ea_boot_Rules_check0_invariant(state)").is_err());
+    assert!(chain(2, "ea_boot_Rules_check1_invariant(state)").is_err());
+}
+
+#[test]
+fn invariant_calls_cannot_expand_the_callers_reads() {
+    let body = format!(
+        "{CONSTRAINTS}
+        ea_policy_result_t ea_example_Operations_check_invariant(const ea_state_t *state) {{
+            return ea_example_Operations_bounded_count_invariant(state);
+        }}"
+    );
+    let declared = IDL.replace(
+        "ea::PolicyResult bounded_count();",
+        "ea::PolicyResult bounded_count();
+         @ea::invariant @ea::reads(\"::example::Record\") ea::PolicyResult check();",
+    );
+    artifact(&declared, OPERATIONS, &body).unwrap();
+
+    let missing = declared.replace(
+        "@ea::reads(\"::example::Record\") ea::PolicyResult check();",
+        "ea::PolicyResult check();",
+    );
+    assert!(artifact(&missing, OPERATIONS, &body).is_err());
+}
+
+const RELATIONS: &str = r#"
+    @ea::reference("::example::Record")
+    struct RecordRef { ea::ObjectRef value; };
+
+    @ea::object_type
+    @ea::lifecycle(ea::EXPLICIT)
+    struct Owner { uint64 state; };
+
+    @ea::reference("::example::Owner")
+    struct OwnerRef { ea::ObjectRef value; };
+
+    @ea::relation(source = "::example::Owner", target = "::example::Record")
+    @ea::dependency
+    struct Binding { uint64 flags; };
+"#;
+
+#[test]
+fn signed_relation_metadata_and_filtered_count() {
+    let idl = IDL
+        .replace(
+            "struct Request",
+            &format!("{RELATIONS}\n    struct Request"),
+        )
+        .replace(
+            "@ea::invariant",
+            "@ea::invariant\n        @ea::reads(\"::example::Binding\")",
+        );
+    let body = CONSTRAINTS.replace(
+        "ea_example_Record_count(state, &count)",
+        "ea_example_Binding_count(state, NULL, NULL, &count)",
+    );
+    let weak = artifact(&idl, OPERATIONS, &body).unwrap();
+    let explicit = idl.replace(
+        "@ea::dependency",
+        "@ea::retention(ea::REF_RETENTION_WEAK) @ea::dependency",
+    );
+    assert_eq!(weak, artifact(&explicit, OPERATIONS, &body).unwrap());
+    let strong = explicit.replace("REF_RETENTION_WEAK", "REF_RETENTION_STRONG");
+    assert_ne!(weak, artifact(&strong, OPERATIONS, &body).unwrap());
+    assert_ne!(
+        weak,
+        artifact(&idl.replace("@ea::dependency", ""), OPERATIONS, &body).unwrap()
+    );
+
+    let header = eac::bind_c(Some("::example"), &[source("policy.idl", &idl)], &[]).unwrap();
+    assert!(header.contains("ea_example_Binding_count(const ea_state_t *, const ea_example_OwnerRef_t *, const ea_example_RecordRef_t *, uint64_t *)"));
+    assert!(!header.contains("ea_example_Binding_create("));
+
+    let read = body.replace("if (ea_example_Binding_count", "ea_example_RecordRef_t record;\n    if (ea_example_Record_ref_at(state, 0u, &record) != Ok) return Error;\n    if (ea_example_Binding_count")
+        .replace("NULL, NULL", "NULL, &record");
+    artifact(&idl, OPERATIONS, &read).unwrap();
+    let swapped = read.replace("NULL, &record", "&record, NULL");
+    assert!(artifact(&idl, OPERATIONS, &swapped).is_err());
+    assert!(artifact(&idl, OPERATIONS, &body.replace("NULL, NULL, ", "")).is_err());
+    assert!(
+        artifact(
+            &idl.replace("@ea::reads(\"::example::Binding\")", ""),
+            OPERATIONS,
+            &body
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn rejects_invalid_relations() {
+    for invalid in [
+        RELATIONS.replace("source =", "target ="),
+        RELATIONS.replace(
+            "source = \"::example::Owner\"",
+            "source = \"::example::Request\"",
+        ),
+        RELATIONS.replace(
+            "target = \"::example::Record\"",
+            "target = \"::example::Binding\"",
+        ),
+        RELATIONS.replace("uint64 flags", "RecordRef flags"),
+        RELATIONS.replace("@ea::dependency", "@ea::dependency @ea::dependency"),
+        RELATIONS.replace("@ea::dependency", "@ea::retention(ea::EXPLICIT)"),
+        RELATIONS.replace("@ea::dependency", "@ea::object_type"),
+    ] {
+        let idl = IDL.replace("struct Request", &format!("{invalid}\n    struct Request"));
+        assert!(
+            artifact(&idl, OPERATIONS, CONSTRAINTS).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn checks_relation_operations_and_all_outputs() {
+    let idl = IDL.replace("struct Request", &format!("{RELATIONS}\n    struct Request"))
+        .replace("@ea::effect", "@ea::effect\n        @ea::reads(\"::example::Binding\")\n        @ea::writes(\"::example::Binding\")");
+    let operations = OPERATIONS.replace("uint32_t level = request->level;", r#"
+    ea_example_BindingRef_t previous;
+    ea_example_BindingRef_t created;
+    ea_example_OwnerRef_t source;
+    ea_example_RecordRef_t target;
+    ea_example_Binding_t attrs;
+    if (ea_example_Binding_ref_at(ea_context_before(ctx), NULL, NULL, 0u, &previous, &source, &target, &attrs) != Ok)
+        return Error;
+    if (ea_example_Binding_update(transition, previous, &attrs) != Ok)
+        return Error;
+    if (ea_example_Binding_unlink(transition, previous) != Ok)
+        return Error;
+    if (ea_example_Binding_link(transition, source, target, &attrs, &created) != Ok)
+        return Error;
+    uint32_t level = request->level;"#);
+    artifact(&idl, OPERATIONS, CONSTRAINTS).unwrap();
+    artifact(&idl, &operations, CONSTRAINTS).unwrap();
+
+    for invalid in [
+        operations.replace("source, target,", "target, source,"),
+        operations.replace(
+            "&attrs) != Ok)\n        return Error;",
+            "&attrs) == Ok)\n        return Error;",
+        ),
+        operations.replace("unlink(transition, previous)", "unlink(transition, source)"),
+        operations.replace("&created)", "&target)"),
+        operations.replace("previous, &source, &target", "previous, &target, &source"),
+    ] {
+        assert!(artifact(&idl, &invalid, CONSTRAINTS).is_err());
+    }
+    let read_only = idl.replace("@ea::writes(\"::example::Binding\")", "");
+    assert!(artifact(&read_only, &operations, CONSTRAINTS).is_err());
+}

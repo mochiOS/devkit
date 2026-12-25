@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 const MAX_NESTING: usize = 48;
 
 pub(super) enum Literal {
+    Null,
     Unsigned(u64),
     Bool(bool),
 }
@@ -69,17 +70,19 @@ enum Node {
     Binary(u8, bool, Box<Expr>, Box<Expr>),
     ShortCircuit(bool, Box<Expr>, Box<Expr>),
     Host(u8, Box<Expr>),
+    Call(usize, Box<Expr>),
     Construct(Vec<Expr>),
-    TypedHost(u8, String, Vec<Expr>, Option<usize>),
+    TypedHost(u8, String, Vec<Expr>, Vec<usize>),
 }
 
 impl Expr {
     fn new(ty: &str, node: Node) -> Result<Self> {
         let (depth, stack, has_side_effect) = match &node {
             Node::Constant(_) | Node::Local(_) => (1, 1, false),
-            Node::Field(inner, _) | Node::Unary(_, inner) | Node::Host(_, inner) => {
-                (1 + inner.depth, inner.stack, inner.has_side_effect)
-            }
+            Node::Field(inner, _)
+            | Node::Unary(_, inner)
+            | Node::Host(_, inner)
+            | Node::Call(_, inner) => (1 + inner.depth, inner.stack, inner.has_side_effect),
             Node::Binary(_, _, left, right) => (
                 1 + left.depth.max(right.depth),
                 left.stack.max(1 + right.stack),
@@ -98,8 +101,8 @@ impl Expr {
                     .map(|(index, value)| index + value.stack)
                     .max()
                     .unwrap_or(1);
-                let output_stack = if matches!(node, Node::TypedHost(_, _, _, Some(_))) {
-                    2
+                let output_stack = if let Node::TypedHost(_, _, _, outputs) = &node {
+                    1 + outputs.len()
                 } else {
                     1
                 };
@@ -122,16 +125,16 @@ impl Expr {
         })
     }
 
-    fn output_guard(&self) -> Option<(usize, bool)> {
+    fn output_guard(&self) -> Option<(Vec<usize>, bool)> {
         let Node::Binary(0x20, inverted, left, right) = &self.node else {
             return None;
         };
         for (call, status) in [(left, right), (right, left)] {
-            if let Node::TypedHost(_, _, _, Some(slot)) = &call.node
+            if let Node::TypedHost(_, _, _, slots) = &call.node
                 && status.ty == STATUS
                 && matches!(status.node, Node::Constant(Literal::Unsigned(0)))
             {
-                return Some((*slot, !inverted));
+                return Some((slots.clone(), !inverted));
             }
         }
         None
@@ -181,6 +184,10 @@ impl Expr {
                 };
                 patch(code, end);
             }
+            Node::Call(index, arg) => {
+                arg.emit(code);
+                code.push(Instruction::Index(0x32, index));
+            }
             Node::Host(op, arg) => {
                 arg.emit(code);
                 code.push(Instruction::Host(op, None));
@@ -196,9 +203,8 @@ impl Expr {
                     argument.emit(code);
                 }
                 code.push(Instruction::Host(opcode, Some(kind)));
-                // These calls push ApiStatus followed by the typed output.
-                // Fatal host failures prevent a successful evaluation.
-                if let Some(slot) = output {
+                // 状態コードを残し、最後の出力から順に局所変数に移す。
+                for slot in output.into_iter().rev() {
                     code.push(Instruction::Index(0x03, slot));
                 }
             }
@@ -225,6 +231,7 @@ pub(super) fn parse(
             tokens: &mut tokens,
             schema,
             entry,
+            entries,
             variables: Vec::new(),
             output: None,
             function: Function {
@@ -243,6 +250,7 @@ struct Compiler<'a, 's> {
     tokens: &'a mut Tokens<'s>,
     schema: &'a Schema,
     entry: &'a Entry,
+    entries: &'a BTreeMap<String, Entry>,
     variables: Vec<(String, Binding)>,
     output: Option<Output>,
     function: Function,
@@ -280,10 +288,20 @@ fn default_output(
             code.push(Instruction::Typed(0x0b, kind.into()));
             return Ok(());
         }
+        Type::Array { element, length } => {
+            for index in 0..*length {
+                path.push(index);
+                default_output(schema, element, stack, path, fields, code)?;
+                path.pop();
+                stack += 1;
+            }
+            code.push(Instruction::Typed(0x0e, kind.into()));
+            return Ok(());
+        }
         Type::Integer { .. } => Literal::Unsigned(0),
         Type::Bool => Literal::Bool(false),
         Type::Enum(entries) => Literal::Unsigned(entries[0].1.into()),
-        Type::Reference(_) | Type::Handle(_) => {
+        Type::Reference(_) | Type::Edge(_) | Type::Handle(_) => {
             return Err(Error::Source(format!(
                 "unsupported Query output type {kind}"
             )));
@@ -437,11 +455,13 @@ impl Compiler<'_, '_> {
             .initialized = true;
     }
 
-    fn apply_output_guard(&mut self, guard: Option<(usize, bool)>, branch: bool) {
-        if let Some((slot, success)) = guard
-            && branch == success
+    fn apply_output_guard(&mut self, guard: &Option<(Vec<usize>, bool)>, branch: bool) {
+        if let Some((slots, success)) = guard
+            && branch == *success
         {
-            self.initialize(slot);
+            for &slot in slots {
+                self.initialize(slot);
+            }
         }
     }
 
@@ -474,22 +494,50 @@ impl Compiler<'_, '_> {
                 }
             }
         }
+        // 各要素の初期化を証明するため、出力側の添字は定数に限定する。
+        let mut array = None;
+        if let Type::Array { element, length } = &self.schema.types[&kind] {
+            self.tokens.expect("[")?;
+            if self.tokens.peek().kind != Kind::Number {
+                return Err(self.tokens.error("expected a constant output index"));
+            }
+            let index = integer(self.tokens.peek().text)
+                .filter(|i| *i < *length as u64)
+                .ok_or_else(|| {
+                    self.tokens
+                        .error("expected a constant output index in range")
+                })?;
+            self.tokens.next();
+            self.tokens.expect("]")?;
+            array = Some((kind, index));
+            kind = element.clone();
+        }
         self.tokens.expect("=")?;
         let value = self.expression(1, 0)?;
         let value = self.convert(value, &kind)?;
         self.tokens.expect(";")?;
 
-        if !members.is_empty() {
+        if !members.is_empty() || array.is_some() {
             self.function.code.push(Instruction::Index(0x02, slot));
-            for (parent, index) in &members[..members.len() - 1] {
+            let count = members.len() - usize::from(array.is_none());
+            for (parent, index) in &members[..count] {
                 self.function.code.push(Instruction::Simple(0x08));
                 self.function
                     .code
                     .push(Instruction::Field(0x09, parent.clone(), *index));
             }
         }
+        let mut path: Vec<_> = members.iter().map(|(_, index)| *index).collect();
+        if let Some((_, index)) = &array {
+            path.push(*index as usize);
+            self.function
+                .code
+                .push(Instruction::Constant(U64.into(), Literal::Unsigned(*index)));
+        }
         value.emit(&mut self.function.code);
-        let path: Vec<_> = members.iter().map(|(_, index)| *index).collect();
+        if let Some((parent, _)) = array {
+            self.function.code.push(Instruction::Typed(0x0d, parent));
+        }
         for (parent, index) in members.into_iter().rev() {
             self.function
                 .code
@@ -573,11 +621,11 @@ impl Compiler<'_, '_> {
             condition.emit(&mut self.function.code);
             let otherwise = jump(&mut self.function.code, 0x31);
             let incoming = self.initialization();
-            self.apply_output_guard(guard, true);
+            self.apply_output_guard(&guard, true);
             let then_returns = self.statement(level + 1, false)?;
             let then_state = self.initialization();
             self.restore_initialization(incoming);
-            self.apply_output_guard(guard, false);
+            self.apply_output_guard(&guard, false);
             let (else_returns, end) = if self.tokens.eat("else") {
                 let end = (!then_returns).then(|| jump(&mut self.function.code, 0x30));
                 patch(&mut self.function.code, otherwise);
@@ -607,13 +655,13 @@ impl Compiler<'_, '_> {
             condition.emit(&mut self.function.code);
             let end = jump(&mut self.function.code, 0x31);
             let incoming = self.initialization();
-            self.apply_output_guard(guard, true);
+            self.apply_output_guard(&guard, true);
             if !self.statement(level + 1, false)? {
                 self.function.code.push(Instruction::Index(0x30, start));
             }
             patch(&mut self.function.code, end);
             self.restore_initialization(incoming);
-            self.apply_output_guard(guard, false);
+            self.apply_output_guard(&guard, false);
             return Ok(false);
         }
 
@@ -645,7 +693,15 @@ impl Compiler<'_, '_> {
                 return Err(Error::Limit);
             }
             let value = if !read_only
-                && matches!(self.schema.types[&kind], Type::Reference(_))
+                && matches!(
+                    self.schema.types[&kind],
+                    Type::Reference(_)
+                        | Type::Edge(_)
+                        | Type::Record {
+                            protection: Some(idl::Protection::Relation { .. }),
+                            ..
+                        }
+                )
                 && self.tokens.at(";")
             {
                 None
@@ -809,7 +865,20 @@ impl Compiler<'_, '_> {
             }
             _ => return Err(self.tokens.error("expected a supported C expression")),
         };
-        while self.tokens.at(".") || self.tokens.at("->") {
+        while self.tokens.at(".") || self.tokens.at("->") || self.tokens.at("[") {
+            if !pointer && self.tokens.eat("[") {
+                let Type::Array { element, .. } = &self.schema.types[&value.ty] else {
+                    return Err(self.tokens.error("index requires a fixed array"));
+                };
+                let index = self.expression(1, level + 1)?;
+                let index = self.convert(index, U64)?;
+                self.tokens.expect("]")?;
+                value = Expr::new(
+                    element,
+                    Node::Binary(0x0c, false, Box::new(value), Box::new(index)),
+                )?;
+                continue;
+            }
             let selector = self.tokens.next().text;
             if pointer != (selector == "->") {
                 return Err(self
@@ -838,6 +907,25 @@ impl Compiler<'_, '_> {
 
     fn call(&mut self, name: &str, level: usize) -> Result<Expr> {
         let input = self.expression(1, level)?;
+        if let Some(target) = self.entries.get(name) {
+            if self.entry.role != Role::Invariant
+                || target.role != Role::Invariant
+                || input.ty != VIEW
+                || !target.reads.is_subset(&self.entry.reads)
+            {
+                return Err(self
+                    .tokens
+                    .error("incompatible invariant call or undeclared reads"));
+            }
+            self.tokens.expect(")")?;
+            // 関数番号は出力時と同じ名前順で決める。
+            let index = self
+                .entries
+                .keys()
+                .position(|key| key == name)
+                .ok_or(Error::Limit)?;
+            return Expr::new(POLICY, Node::Call(index, Box::new(input)));
+        }
         if input.ty == CONTEXT {
             let accessor = match name {
                 "ea_context_mode" => Some((2, MODE)),
@@ -858,6 +946,8 @@ impl Compiler<'_, '_> {
             ("_create", 20),
             ("_update", 21),
             ("_destroy", 22),
+            ("_link", 23),
+            ("_unlink", 24),
         ]
         .into_iter()
         .find_map(|(suffix, opcode)| name.strip_suffix(suffix).map(|prefix| (prefix, opcode)))
@@ -870,17 +960,159 @@ impl Compiler<'_, '_> {
                 (matches!(
                     descriptor,
                     Type::Record {
-                        lifecycle: Some(_),
+                        protection: Some(_),
                         ..
                     }
                 ) && prefix == idl::c_prefix(kind))
                 .then_some(kind)
             })
             .ok_or_else(|| self.tokens.error(&format!("unsupported C call {name}")))?;
+        if let Type::Record {
+            protection: Some(idl::Protection::Relation { endpoints, .. }),
+            ..
+        } = &self.schema.types[kind]
+        {
+            return match opcode {
+                10 | 11 => self.relation_read(kind, endpoints, opcode + 4, input, level),
+                21 => self.relation_change(kind, endpoints, 25, input, level),
+                23 | 24 => self.relation_change(kind, endpoints, opcode, input, level),
+                _ => Err(self.tokens.error("invalid relation operation")),
+            };
+        }
+        if opcode >= 23 {
+            return Err(self.tokens.error("link and unlink require a relation"));
+        }
         if opcode <= 13 {
             return self.object_read(kind, opcode, input, level);
         }
         self.object_change(kind, opcode, input, level)
+    }
+
+    fn relation_read(
+        &mut self,
+        kind: &str,
+        endpoints: &[String; 2],
+        opcode: u8,
+        view: Expr,
+        level: usize,
+    ) -> Result<Expr> {
+        if view.ty != VIEW || !self.entry.reads.contains(kind) {
+            return Err(self
+                .tokens
+                .error("relation read requires a View and a declared read"));
+        }
+
+        let mut arguments = vec![view];
+        for endpoint in endpoints {
+            self.tokens.expect(",")?;
+            let reference = self.schema.reference_to(endpoint)?;
+            if self.tokens.eat("NULL") {
+                arguments.push(Expr::new(reference, Node::Constant(Literal::Null))?);
+                continue;
+            }
+
+            self.tokens.expect("&")?;
+            let value = self.primary(level + 1)?;
+            if value.ty != reference || !matches!(value.node, Node::Local(_) | Node::Field(..)) {
+                return Err(self.tokens.error("incorrect relation endpoint reference"));
+            }
+            arguments.push(value);
+        }
+
+        let mut outputs = Vec::new();
+        if opcode == 14 {
+            outputs.push(self.relation_output(U64)?);
+        } else {
+            self.tokens.expect(",")?;
+            let index = self.expression(1, level)?;
+            arguments.push(self.convert(index, U64)?);
+            outputs.push(self.relation_output(&format!("{kind}Ref"))?);
+            for endpoint in endpoints {
+                let slot = self.relation_output(self.schema.reference_to(endpoint)?)?;
+                if outputs.contains(&slot) {
+                    return Err(self.tokens.error("relation outputs must be distinct"));
+                }
+                outputs.push(slot);
+            }
+            outputs.push(self.relation_output(kind)?);
+        }
+        self.tokens.expect(")")?;
+        Expr::new(
+            STATUS,
+            Node::TypedHost(opcode, kind.into(), arguments, outputs),
+        )
+    }
+
+    fn relation_output(&mut self, expected: &str) -> Result<usize> {
+        self.tokens.expect(",")?;
+        self.tokens.expect("&")?;
+        let name = self.tokens.identifier()?;
+        let out = self
+            .binding(name)
+            .filter(|out| out.ty == expected && !out.pointer && !out.read_only)
+            .ok_or_else(|| {
+                self.tokens
+                    .error("invalid relation output type or destination")
+            })?;
+        Ok(out.slot)
+    }
+
+    fn relation_change(
+        &mut self,
+        kind: &str,
+        endpoints: &[String; 2],
+        opcode: u8,
+        transition: Expr,
+        level: usize,
+    ) -> Result<Expr> {
+        if self.entry.role != Role::Transition
+            || transition.ty != TRANSITION
+            || !self.entry.writes.contains(kind)
+        {
+            return Err(self
+                .tokens
+                .error("relation mutation requires a Transition and declared writes"));
+        }
+
+        let mut arguments = vec![transition];
+        let edge = format!("{kind}Ref");
+        if opcode == 23 {
+            for endpoint in endpoints {
+                self.tokens.expect(",")?;
+                let value = self.expression(1, level)?;
+                if value.ty != self.schema.reference_to(endpoint)? {
+                    return Err(self.tokens.error("incorrect link endpoint type"));
+                }
+                arguments.push(value);
+            }
+        } else {
+            self.tokens.expect(",")?;
+            let value = self.expression(1, level)?;
+            if value.ty != edge {
+                return Err(self.tokens.error("incorrect relation reference type"));
+            }
+            arguments.push(value);
+        }
+
+        if opcode != 24 {
+            self.tokens.expect(",")?;
+            self.tokens.expect("&")?;
+            let name = self.tokens.identifier()?;
+            let attrs = self
+                .binding(name)
+                .filter(|v| v.ty == kind && v.initialized && !v.pointer)
+                .ok_or_else(|| self.tokens.error("invalid relation attributes"))?;
+            arguments.push(Expr::new(kind, Node::Local(attrs.slot))?);
+        }
+        let mut outputs = Vec::new();
+        if opcode == 23 {
+            outputs.push(self.relation_output(&edge)?);
+        }
+        self.tokens.expect(")")?;
+        Expr::new(
+            STATUS,
+            Node::TypedHost(opcode, kind.into(), arguments, outputs),
+        )
     }
 
     fn object_read(&mut self, kind: &str, opcode: u8, view: Expr, level: usize) -> Result<Expr> {
@@ -927,7 +1159,7 @@ impl Compiler<'_, '_> {
         self.tokens.expect(")")?;
         Expr::new(
             STATUS,
-            Node::TypedHost(opcode, kind.into(), arguments, Some(slot)),
+            Node::TypedHost(opcode, kind.into(), arguments, vec![slot]),
         )
     }
 
@@ -996,7 +1228,7 @@ impl Compiler<'_, '_> {
         self.tokens.expect(")")?;
         Expr::new(
             STATUS,
-            Node::TypedHost(opcode, kind.into(), arguments, output),
+            Node::TypedHost(opcode, kind.into(), arguments, output.into_iter().collect()),
         )
     }
 
@@ -1119,7 +1351,7 @@ impl Compiler<'_, '_> {
             self.schema.types.iter().find_map(|(kind, descriptor)| {
                 (matches!(
                     descriptor,
-                    Type::Enum(_) | Type::Record { .. } | Type::Reference(_)
+                    Type::Enum(_) | Type::Record { .. } | Type::Reference(_) | Type::Edge(_)
                 ) && !kind.starts_with("::ea::")
                     && format!("{}_t", idl::c_prefix(kind)) == name)
                     .then(|| kind.clone())
@@ -1205,4 +1437,40 @@ fn patch(code: &mut [Instruction], index: usize) {
         unreachable!()
     };
     *address = target;
+}
+
+// 各関数の最長経路を記録し、共有された呼び出し先も残りの深さで検査する。
+pub(super) fn check_calls(functions: &BTreeMap<String, Function>) -> Result<()> {
+    let code: Vec<_> = functions.values().collect();
+    let mut heights = vec![None; code.len()];
+    for index in 0..code.len() {
+        check_depth(&code, &mut heights, index, 32)?;
+    }
+    Ok(())
+}
+
+fn check_depth(
+    code: &[&Function],
+    heights: &mut [Option<usize>],
+    index: usize,
+    remaining: usize,
+) -> Result<usize> {
+    if remaining == 0 {
+        return Err(Error::Limit);
+    }
+    match heights[index] {
+        Some(0) => return Err(Error::Source("recursive invariant call".into())),
+        Some(height) if height <= remaining => return Ok(height),
+        Some(_) => return Err(Error::Limit),
+        None => heights[index] = Some(0),
+    }
+
+    let mut height = 1;
+    for ins in &code[index].code {
+        if let Instruction::Index(0x32, target) = ins {
+            height = height.max(1 + check_depth(code, heights, *target, remaining - 1)?);
+        }
+    }
+    heights[index] = Some(height);
+    Ok(height)
 }

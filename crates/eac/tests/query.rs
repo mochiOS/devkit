@@ -100,3 +100,42 @@ fn checks_output_initialization_on_every_success_path() {
     );
     query(IDL, &inverse).unwrap();
 }
+
+#[test]
+fn checks_fixed_array_types_and_output_coverage() {
+    let idl = IDL
+        .replace(
+            "struct Request {",
+            "typedef uint64 Tags[2]; struct Request { Tags tags;",
+        )
+        .replace("struct Report {", "struct Report { Tags tags;");
+    let c = C.replace(
+        "out->reading.amount = count;",
+        "out->reading.amount = count;
+        out->tags[0] = request->tags[request->threshold];
+        out->tags[1] = request->tags[0];",
+    );
+    let module = query(&idl, &c).unwrap();
+    let key = SigningKey::from_bytes(&[2; 32]);
+    verify(
+        &sign(&module, &key).unwrap(),
+        key.verifying_key().as_bytes(),
+    )
+    .unwrap();
+
+    for length in ["0", "65537", "true", "\"2\""] {
+        assert!(query(&idl.replace("Tags[2]", &format!("Tags[{length}]")), &c).is_err());
+    }
+    for element in ["Tags", "Sample", "Unknown"] {
+        assert!(query(&idl.replace("uint64 Tags", &format!("{element} Tags")), &c).is_err());
+    }
+    for index in ["0", "2", "count", "\"1\""] {
+        assert!(
+            query(
+                &idl,
+                &c.replace("out->tags[1]", &format!("out->tags[{index}]"))
+            )
+            .is_err()
+        );
+    }
+}

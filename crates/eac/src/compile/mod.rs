@@ -5,7 +5,7 @@ mod policy;
 mod syntax;
 
 use crate::{Envelope, Error, Result, cbor::Encoder, encode_unsigned, linkage::Imports};
-use idl::{Role, Schema, Type, role_name};
+use idl::{Protection, Role, Schema, Type, role_name};
 use policy::{Function, Instruction, Literal};
 use std::collections::BTreeMap;
 use syntax::{Tokens, valid_qualified};
@@ -89,6 +89,7 @@ pub fn compile_with_imports(
             return Err(Error::Source(format!("missing C policy function {name}")));
         }
     }
+    policy::check_calls(&functions)?;
     let artifact = encode_module(
         module,
         [*major, *minor, *patch],
@@ -182,25 +183,61 @@ fn encode_module(
                     out.uint(*value);
                 }
             }
-            Type::Record { fields, lifecycle } => {
-                out.array(if lifecycle.is_some() { 4 } else { 2 });
-                out.uint(if lifecycle.is_some() { 6 } else { 3 });
+            Type::Record { fields, protection } => {
+                let (size, tag) = match protection {
+                    None => (2, 3),
+                    Some(Protection::Object { .. }) => (4, 6),
+                    Some(Protection::Relation { .. }) => (6, 7),
+                };
+                out.array(size);
+                out.uint(tag);
                 out.array(fields.len());
                 for (name, kind) in fields {
                     out.array(2);
                     out.text(name);
                     out.text(kind);
                 }
-                if let Some(value) = lifecycle {
-                    out.uint(*value);
-                    out.array(0);
+                match protection {
+                    None => {}
+                    Some(Protection::Object {
+                        lifecycle,
+                        references,
+                    }) => {
+                        out.uint(*lifecycle);
+                        out.array(references.len());
+                        for (index, field) in references {
+                            out.array(6);
+                            out.uint(*index);
+                            out.uint(u64::from(field.owner));
+                            out.uint(u64::from(field.strong));
+                            out.boolean(field.dependency);
+                            out.uint(u64::from(field.owner_input));
+                            out.uint(u64::from(field.revoke_owner));
+                        }
+                    }
+                    Some(Protection::Relation {
+                        endpoints,
+                        strong,
+                        dependency,
+                    }) => {
+                        out.text(&endpoints[0]);
+                        out.text(&endpoints[1]);
+                        out.uint(u64::from(*strong));
+                        out.boolean(*dependency);
+                    }
                 }
             }
-            Type::Reference(target) => {
+            Type::Array { element, length } => {
+                out.array(3);
+                out.uint(4);
+                out.text(element);
+                out.uint(*length);
+            }
+            Type::Reference(target) | Type::Edge(target) => {
                 out.array(3);
                 out.uint(5);
                 out.text(target);
-                out.uint(0);
+                out.uint(if matches!(kind, Type::Edge(_)) { 2 } else { 0 });
             }
             Type::Handle(kind) => {
                 out.array(3);
@@ -251,6 +288,7 @@ fn encode_module(
                     match value {
                         Literal::Unsigned(value) => out.uint(*value),
                         Literal::Bool(value) => out.boolean(*value),
+                        Literal::Null => out.nil(),
                     }
                 }
                 Instruction::Host(id, kind) => {

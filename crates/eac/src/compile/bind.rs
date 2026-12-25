@@ -114,9 +114,13 @@ fn declare_type<'a>(
             declare_type(out, schema, member, emitted);
         }
     }
+    if let Type::Array { element, .. } = kind {
+        declare_type(out, schema, element, emitted);
+    }
     let guard = format!("EA_BINDING_TYPE_{ty}");
     writeln!(out, "#ifndef {guard}\n#define {guard}").unwrap();
     match kind {
+        Type::Edge(_) => writeln!(out, "typedef struct {{ ea_edge_ref_t value; }} {ty};").unwrap(),
         Type::Reference(_) => {
             writeln!(out, "typedef struct {{ ea_object_ref_t value; }} {ty};").unwrap()
         }
@@ -138,6 +142,9 @@ fn declare_type<'a>(
             }
             writeln!(out, "}} {ty};").unwrap();
         }
+        Type::Array { element, length } => {
+            writeln!(out, "typedef {} {ty}[{length}];", c_type(schema, element)).unwrap();
+        }
         Type::Integer { .. } | Type::Bool | Type::Handle(_) => {}
     }
     out.push_str("#endif\n\n");
@@ -145,10 +152,36 @@ fn declare_type<'a>(
 
 fn declare_object_calls(out: &mut String, schema: &Schema) -> Result<()> {
     for (name, ty) in &schema.types {
+        if let Type::Record {
+            protection: Some(super::idl::Protection::Relation { endpoints, .. }),
+            ..
+        } = ty
+        {
+            let prefix = c_prefix(name);
+            let source = c_type(schema, schema.reference_to(&endpoints[0])?);
+            let target = c_type(schema, schema.reference_to(&endpoints[1])?);
+            let attrs = c_type(schema, name);
+            let edge = c_type(schema, &format!("{name}Ref"));
+            writeln!(out, "ea_api_status_t {prefix}_count(const ea_state_t *, const {source} *, const {target} *, uint64_t *);").unwrap();
+            writeln!(out, "ea_api_status_t {prefix}_ref_at(const ea_state_t *, const {source} *, const {target} *, uint64_t, {edge} *, {source} *, {target} *, {attrs} *);").unwrap();
+            writeln!(out, "ea_api_status_t {prefix}_link(ea_transition_t *, {source}, {target}, const {attrs} *, {edge} *);").unwrap();
+            writeln!(
+                out,
+                "ea_api_status_t {prefix}_unlink(ea_transition_t *, {edge});"
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "ea_api_status_t {prefix}_update(ea_transition_t *, {edge}, const {attrs} *);"
+            )
+            .unwrap();
+            continue;
+        }
+
         if !matches!(
             ty,
             Type::Record {
-                lifecycle: Some(_),
+                protection: Some(super::idl::Protection::Object { .. }),
                 ..
             }
         ) {
@@ -241,6 +274,9 @@ fn emit_codec<'a>(
             emit_codec(out, schema, member, direction, emitted);
         }
     }
+    if let Type::Array { element, .. } = kind {
+        emit_codec(out, schema, element, direction, emitted);
+    }
     let name_fn = direction.function(name);
     let ty = c_type(schema, name);
     writeln!(
@@ -286,6 +322,7 @@ fn emit_encode(out: &mut String, ty: &Type, direction: Direction) {
             out.push_str("    return ea_cbor_put_int(wire, *value);\n")
         }
         Type::Bool => out.push_str("    return ea_cbor_put_byte(wire, *value ? 0xf5 : 0xf4);\n"),
+        Type::Edge(_) => out.push_str("    ea_object_ref_t ref = {value->value.id, value->value.generation};\n    return ea_cbor_put_ref(wire, ref);\n"),
         Type::Reference(_) => out.push_str("    return ea_cbor_put_ref(wire, value->value);\n"),
         Type::Enum(variants) => emit_enum_check(
             out,
@@ -293,6 +330,21 @@ fn emit_encode(out: &mut String, ty: &Type, direction: Direction) {
             "*value",
             "return ea_cbor_put(wire, 0, *value);",
         ),
+        Type::Array { element, length } => {
+            writeln!(
+                out,
+                "    if (!ea_cbor_put(wire, 4, {length})) return false;"
+            )
+            .unwrap();
+            writeln!(out, "    for (size_t i = 0; i < {length}; ++i) {{").unwrap();
+            writeln!(
+                out,
+                "        if (!{}(wire, &(*value)[i])) return false;",
+                direction.function(element)
+            )
+            .unwrap();
+            out.push_str("    }\n    return true;\n");
+        }
         Type::Record { fields, .. } => {
             if fields.is_empty() {
                 out.push_str("    (void)value;\n");
@@ -344,6 +396,7 @@ fn emit_decode(out: &mut String, ty: &Type, direction: Direction) {
             .unwrap();
         }
         Type::Bool => out.push_str("    return ea_cbor_get_bool(wire, value);\n"),
+        Type::Edge(_) => out.push_str("    ea_object_ref_t ref;\n    if (!ea_cbor_get_ref(wire, &ref)) return false;\n    value->value.id = ref.id;\n    value->value.generation = ref.generation;\n    return true;\n"),
         Type::Reference(_) => out.push_str("    return ea_cbor_get_ref(wire, &value->value);\n"),
         Type::Enum(variants) => {
             out.push_str(
@@ -355,6 +408,21 @@ fn emit_decode(out: &mut String, ty: &Type, direction: Direction) {
                 "number",
                 "*value = (uint32_t)number; return true;",
             );
+        }
+        Type::Array { element, length } => {
+            writeln!(
+                out,
+                "    if (!ea_cbor_get_array(wire, {length})) return false;"
+            )
+            .unwrap();
+            writeln!(out, "    for (size_t i = 0; i < {length}; ++i) {{").unwrap();
+            writeln!(
+                out,
+                "        if (!{}(wire, &(*value)[i])) return false;",
+                direction.function(element)
+            )
+            .unwrap();
+            out.push_str("    }\n    return true;\n");
         }
         Type::Record { fields, .. } => {
             if fields.is_empty() {

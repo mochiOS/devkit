@@ -22,6 +22,14 @@ pub fn bind_rust(
         let native = rust_type(&schema, name);
         match kind {
             Type::Integer { .. } | Type::Bool | Type::Handle(_) => {}
+            Type::Array { element, length } => {
+                writeln!(
+                    out,
+                    "pub type {native} = [{}; {length}];",
+                    rust_type(&schema, element)
+                )
+                .unwrap();
+            }
             Type::Enum(variants) => {
                 writeln!(out, "\n#[derive(Clone, Copy, Debug, Eq, PartialEq)]\n#[repr(u32)]\npub enum {native} {{").unwrap();
                 for (variant, value) in variants {
@@ -33,7 +41,7 @@ pub fn bind_rust(
                 }
                 out.push_str("            _ => None,\n        }\n    }\n}\n");
             }
-            Type::Reference(_) => {
+            Type::Reference(_) | Type::Edge(_) => {
                 writeln!(out, "\n#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub struct {native} {{ pub value: ObjectRef }}\nimpl Value for {native} {{\n    fn encode(&self, wire: &mut Writer<'_>) -> Option<()> {{ self.value.encode(wire) }}\n    fn decode(wire: &mut Reader<'_>) -> Option<Self> {{ Some(Self {{ value: ObjectRef::decode(wire)? }}) }}\n}}").unwrap();
             }
             Type::Record { fields, .. } => {
@@ -112,7 +120,13 @@ fn rust_type(schema: &Schema, name: &str) -> String {
     match &schema.types[name] {
         Type::Integer { bits, signed } => format!("{}{bits}", if *signed { 'i' } else { 'u' }),
         Type::Bool => "bool".into(),
-        Type::Enum(_) | Type::Record { .. } | Type::Reference(_) => format!("{}_t", c_prefix(name)),
+        Type::Enum(_)
+        | Type::Array { .. }
+        | Type::Record { .. }
+        | Type::Reference(_)
+        | Type::Edge(_) => {
+            format!("{}_t", c_prefix(name))
+        }
         Type::Handle(_) => unreachable!("handle in Rust bindings"),
     }
 }

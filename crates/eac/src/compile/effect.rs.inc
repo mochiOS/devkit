@@ -226,3 +226,25 @@ fn decode_reply<V: Value>(reply: OperationReply<'_>) -> Option<(OperationResult,
     };
     Some((reply.result, value))
 }
+
+impl<T: Value + Copy, const N: usize> Value for [T; N] {
+    fn encode(&self, wire: &mut Writer<'_>) -> Option<()> {
+        wire.put(4, N as u64)?;
+        for item in self {
+            item.encode(wire)?;
+        }
+        Some(())
+    }
+
+    fn decode(wire: &mut Reader<'_>) -> Option<Self> {
+        wire.array(N as u64)?;
+        if N == 0 {
+            return None;
+        }
+        let mut items = [T::decode(wire)?; N];
+        for item in &mut items[1..] {
+            *item = T::decode(wire)?;
+        }
+        Some(items)
+    }
+}
