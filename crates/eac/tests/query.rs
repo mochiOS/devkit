@@ -102,6 +102,43 @@ fn checks_output_initialization_on_every_success_path() {
 }
 
 #[test]
+fn writes_nested_arrays_of_records() {
+    let idl = IDL.replace(
+        "struct Report {",
+        "struct Cell { uint64 amount; boolean valid; };
+         typedef Cell Row[2]; typedef Row Grid[1]; struct Report { Grid grid;",
+    );
+    let body = "out->grid[0][1].amount = count;
+        out->grid[0][0].valid = request->enabled;
+        out->grid[0][0].amount = request->threshold;
+        out->grid[0][1].valid = request->enabled;";
+    let c = C.replace(
+        "out->reading.amount = count;",
+        &format!("out->reading.amount = count; {body}"),
+    );
+    let module = query(&idl, &c).unwrap();
+    let key = SigningKey::from_bytes(&[2; 32]);
+    verify(
+        &sign(&module, &key).unwrap(),
+        key.verifying_key().as_bytes(),
+    )
+    .unwrap();
+
+    for target in [
+        "[0][0].amount",
+        "[0][2].amount",
+        "[1][1].amount",
+        "[0][count].amount",
+        "[0][1].other",
+    ] {
+        assert!(
+            query(&idl, &c.replace("[0][1].amount", target)).is_err(),
+            "{target}"
+        );
+    }
+}
+
+#[test]
 fn checks_fixed_array_types_and_output_coverage() {
     let idl = IDL
         .replace(

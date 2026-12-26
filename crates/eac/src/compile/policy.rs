@@ -270,6 +270,71 @@ struct Compiler<'a, 's> {
     function: Function,
 }
 
+enum OutputStep {
+    Field(String, usize),
+    Index(String, usize),
+}
+
+impl OutputStep {
+    fn position(&self) -> usize {
+        match self {
+            Self::Field(_, i) | Self::Index(_, i) => *i,
+        }
+    }
+
+    fn read(&self, code: &mut Vec<Instruction>) {
+        match self {
+            Self::Field(parent, i) => code.push(Instruction::Field(0x09, parent.clone(), *i)),
+            Self::Index(parent, i) => {
+                code.push(Instruction::Constant(
+                    U64.into(),
+                    Literal::Unsigned(*i as u64),
+                ));
+                code.push(Instruction::Typed(0x0c, parent.clone()));
+            }
+        }
+    }
+
+    fn replace(self) -> Instruction {
+        match self {
+            Self::Field(parent, i) => Instruction::Field(0x0a, parent, i),
+            Self::Index(parent, _) => Instruction::Typed(0x0d, parent),
+        }
+    }
+}
+
+// 更新後の子から親を順に組み直すため、元の親と添字をスタックに残す。
+fn prepare_output(code: &mut Vec<Instruction>, slot: usize, steps: &[OutputStep]) {
+    if steps.is_empty() {
+        return;
+    }
+    code.push(Instruction::Index(0x02, slot));
+    for (i, step) in steps.iter().enumerate() {
+        let last = i + 1 == steps.len();
+        match step {
+            OutputStep::Field(..) if !last => {
+                code.push(Instruction::Simple(0x08));
+                step.read(code);
+            }
+            OutputStep::Index(_, index) => {
+                code.push(Instruction::Constant(
+                    U64.into(),
+                    Literal::Unsigned(*index as u64),
+                ));
+                if last {
+                    continue;
+                }
+                // 添字を消費せず、同じ出力変数から子を取り出す。
+                code.push(Instruction::Index(0x02, slot));
+                for part in &steps[..=i] {
+                    part.read(code);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 struct Output {
     name: String,
     kind: String,
@@ -480,85 +545,77 @@ impl Compiler<'_, '_> {
         }
     }
 
+    fn output_index(&mut self, length: usize) -> Result<usize> {
+        // 初期化済みの要素を特定できる定数だけを許す。
+        self.tokens.expect("[")?;
+        let token = self.tokens.next();
+        if token.kind != Kind::Number {
+            return Err(self.tokens.error("expected a constant output index"));
+        }
+        let index = integer(token.text)
+            .filter(|i| *i < length as u64)
+            .ok_or_else(|| {
+                self.tokens
+                    .error("expected a constant output index in range")
+            })?;
+        self.tokens.expect("]")?;
+        Ok(index as usize)
+    }
+
     fn query_assignment(&mut self, indirect: bool) -> Result<()> {
         let output = self.output.as_ref().expect("Query output");
         let (slot, mut kind) = (output.slot, output.kind.clone());
-        let mut members = Vec::new();
-        if indirect {
-            self.tokens.expect(&output.name)?;
-        } else {
-            self.tokens.expect(&output.name)?;
-            self.tokens.expect("->")?;
-            loop {
-                let field = self.tokens.identifier()?;
-                let Type::Record { fields, .. } = &self.schema.types[&kind] else {
-                    return Err(self.tokens.error("Query output member requires a record"));
-                };
-                let (index, (_, member)) = fields
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (name, _))| name == field)
-                    .ok_or_else(|| {
-                        self.tokens
-                            .error(&format!("unknown Query output field {field}"))
-                    })?;
-                members.push((kind, index));
-                kind = member.clone();
-                if !self.tokens.eat(".") {
-                    break;
+        self.tokens.expect(&output.name)?;
+        let mut steps = Vec::new();
+        while !indirect && (steps.is_empty() || !self.tokens.at("=")) {
+            if steps.len() >= MAX_NESTING {
+                return Err(Error::Limit);
+            }
+            match &self.schema.types[&kind] {
+                Type::Array { element, length } if !steps.is_empty() => {
+                    let index = self.output_index(*length)?;
+                    steps.push(OutputStep::Index(kind, index));
+                    kind = element.clone();
                 }
+                Type::Record { fields, .. } => {
+                    self.tokens
+                        .expect(if steps.is_empty() { "->" } else { "." })?;
+                    let field = self.tokens.identifier()?;
+                    let (index, (_, member)) = fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (name, _))| name == field)
+                        .ok_or_else(|| {
+                            self.tokens
+                                .error(&format!("unknown Query output field {field}"))
+                        })?;
+                    steps.push(OutputStep::Field(kind, index));
+                    kind = member.clone();
+                }
+                _ => return Err(self.tokens.error("invalid Query output member")),
             }
         }
-        // 各要素の初期化を証明するため、出力側の添字は定数に限定する。
-        let mut array = None;
-        if let Type::Array { element, length } = &self.schema.types[&kind] {
-            self.tokens.expect("[")?;
-            if self.tokens.peek().kind != Kind::Number {
-                return Err(self.tokens.error("expected a constant output index"));
-            }
-            let index = integer(self.tokens.peek().text)
-                .filter(|i| *i < *length as u64)
-                .ok_or_else(|| {
-                    self.tokens
-                        .error("expected a constant output index in range")
-                })?;
-            self.tokens.next();
-            self.tokens.expect("]")?;
-            array = Some((kind, index));
-            kind = element.clone();
+        if matches!(self.schema.types[&kind], Type::Array { .. }) {
+            return Err(self.tokens.error("expected an output array element"));
         }
         self.tokens.expect("=")?;
         let value = self.expression(1, 0)?;
         let value = self.convert(value, &kind)?;
         self.tokens.expect(";")?;
 
-        if !members.is_empty() || array.is_some() {
-            self.function.code.push(Instruction::Index(0x02, slot));
-            let count = members.len() - usize::from(array.is_none());
-            for (parent, index) in &members[..count] {
-                self.function.code.push(Instruction::Simple(0x08));
-                self.function
-                    .code
-                    .push(Instruction::Field(0x09, parent.clone(), *index));
-            }
+        let path: Vec<_> = steps.iter().map(OutputStep::position).collect();
+        let indices = steps
+            .iter()
+            .filter(|s| matches!(s, OutputStep::Index(..)))
+            .count();
+        if value.stack + steps.len() + indices > 256 {
+            return Err(Error::Limit);
         }
-        let mut path: Vec<_> = members.iter().map(|(_, index)| *index).collect();
-        if let Some((_, index)) = &array {
-            path.push(*index as usize);
-            self.function
-                .code
-                .push(Instruction::Constant(U64.into(), Literal::Unsigned(*index)));
-        }
-        value.emit(&mut self.function.code);
-        if let Some((parent, _)) = array {
-            self.function.code.push(Instruction::Typed(0x0d, parent));
-        }
-        for (parent, index) in members.into_iter().rev() {
-            self.function
-                .code
-                .push(Instruction::Field(0x0a, parent, index));
-        }
-        self.function.code.push(Instruction::Index(0x03, slot));
+        let code = &mut self.function.code;
+        prepare_output(code, slot, &steps);
+        value.emit(code);
+        code.extend(steps.into_iter().rev().map(OutputStep::replace));
+        code.push(Instruction::Index(0x03, slot));
 
         let output = self.output.as_mut().expect("Query output");
         for (leaf, assigned) in output.fields.iter().zip(&mut output.assigned) {
