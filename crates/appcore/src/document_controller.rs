@@ -92,7 +92,7 @@ pub enum SaveRequest {
     Started,
     /// 保存先選択を要求しました。選択のキャンセルや後続のI/O失敗も起こり得ます。
     SelectingDestination,
-    /// 別のI/Oが実行中のため受け付けませんでした。
+    /// 別のI/Oを実行中、またはダイアログを表示中のため受け付けませんでした。
     Busy,
     /// 保存の受付または同期保存に失敗し、標準エラーを表示しました。
     Failed,
@@ -292,7 +292,7 @@ impl DocumentController {
 
     /// 未保存確認を通してOpenPanelを表示します。I/O実行中は要求を受け付けません。
     pub fn open(&self) {
-        if self.is_busy() || self.is_presenting() {
+        if !self.can_start_operation() {
             return;
         }
         self.state.pending_open.borrow_mut().take();
@@ -314,7 +314,7 @@ impl DocumentController {
     /// Startedは完了ではありません。保存先未設定・読み取り専用ならSave Asを要求します。
     /// エラーはstatusと標準エラー表示へ反映します。重複要求はBusyです。
     pub fn request_save(&self) -> SaveRequest {
-        if self.is_busy() {
+        if !self.can_start_operation() {
             return SaveRequest::Busy;
         }
         match save_current_document(&self.state, &self.operations) {
@@ -335,7 +335,7 @@ impl DocumentController {
 
     /// 保存先・名前を選ぶSavePanelを表示します。I/O実行中は要求を受け付けません。
     pub fn save_as(&self) {
-        if self.is_busy() {
+        if !self.can_start_operation() {
             return;
         }
         present_save_panel(&self.state, &self.save_panel);
@@ -345,7 +345,7 @@ impl DocumentController {
     /// Returns `false` for clean, untitled, read-only, failed or asynchronous saves.
     /// 非同期保存の受付後はis_busyがtrueです。falseを保存失敗とは解釈しないでください。
     pub fn autosave(&self) -> bool {
-        if self.is_busy() || !self.is_edited() {
+        if !self.can_start_operation() || !self.is_edited() {
             return false;
         }
         matches!(
@@ -358,7 +358,7 @@ impl DocumentController {
     /// Untitled documents cannot be reverted.
     /// new_backgroundでは完了前にfalseを返します。読み込み失敗時や処理中の追加編集は保持します。
     pub fn revert(&self) -> bool {
-        if self.is_busy() {
+        if !self.can_start_operation() {
             return false;
         }
         let Some(path) = self.state.info.borrow().path.clone() else {
@@ -391,7 +391,7 @@ impl DocumentController {
     /// Returns `true` when the window may close immediately. A `false` result
     /// means I/O is pending or the controller presented its unsaved-changes confirmation.
     pub fn request_close(&self) -> bool {
-        if self.is_busy() {
+        if !self.can_start_operation() {
             return false;
         }
         if self.state.close_approved.take() == Some((self.operations.revision)())
@@ -407,6 +407,9 @@ impl DocumentController {
     /// Requests close and installs the action used if asynchronous unsaved
     /// changes handling later approves it.
     pub fn request_close_with(&self, action: impl Fn() + 'static) -> bool {
+        if !self.can_start_operation() {
+            return false;
+        }
         *self.state.close.borrow_mut() = Rc::new(action);
         self.request_close()
     }
@@ -417,6 +420,10 @@ impl DocumentController {
             || self.state.confirmation_window.get().is_some()
             || self.save_panel.is_visible()
             || self.open_panel.is_visible()
+    }
+
+    fn can_start_operation(&self) -> bool {
+        !self.is_busy() && !self.is_presenting()
     }
 
     fn confirm(&self, action: PendingAction) {
@@ -480,23 +487,24 @@ impl View for DocumentController {
 
     fn paint(&self, bounds: Rect, context: &mut PaintContext<'_>) {
         let info = self.state.info.borrow();
-        context.record_command_status(CommandStatus::new(commands::OPEN, bounds, !self.is_busy()));
+        let ready = self.can_start_operation();
+        context.record_command_status(CommandStatus::new(commands::OPEN, bounds, ready));
         context.record_command_status(CommandStatus::new(
             commands::SAVE,
             bounds,
-            !self.is_busy() && self.is_edited(),
+            ready && self.is_edited(),
         ));
         context.record_command_status(CommandStatus::new(
             commands::SAVE_AS,
             bounds,
-            !self.is_busy(),
+            ready,
         ));
         context.record_command_status(CommandStatus::new(
             commands::REVERT,
             bounds,
-            info.path.is_some(),
+            ready && info.path.is_some(),
         ));
-        context.record_command_status(CommandStatus::new(commands::CLOSE, bounds, true));
+        context.record_command_status(CommandStatus::new(commands::CLOSE, bounds, ready));
         drop(info);
         if self.alert.is_visible() {
             self.alert.paint(bounds, context);
@@ -656,10 +664,16 @@ fn save_current_document(
     if !info.metadata.writable {
         return Ok(SaveCurrentResult::NeedsSaveAs);
     }
-    if save_to_path(state, operations, &path)? {
-        Ok(SaveCurrentResult::Saved)
-    } else {
-        Ok(SaveCurrentResult::Pending)
+    match save_to_path(state, operations, &path) {
+        Ok(true) => Ok(SaveCurrentResult::Saved),
+        Ok(false) => Ok(SaveCurrentResult::Pending),
+        Err(error) => {
+            // A snapshot or task submission can fail before a worker exists.
+            // A later, unrelated save must not resume the abandoned operation.
+            state.pending.set(PendingAction::None);
+            state.pending_open.borrow_mut().take();
+            Err(error)
+        }
     }
 }
 
@@ -810,6 +824,61 @@ mod tests {
         assert!(controller.save_panel.is_visible());
         assert_eq!(writes.get(), 0);
         assert_eq!(fs::read(path).unwrap(), b"original");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_second_close_cannot_retarget_an_existing_confirmation() {
+        let root = temporary_directory();
+        let revision = Rc::new(Cell::new(0));
+        let controller = controller(revision.clone(), &root);
+        let closed = Rc::new(Cell::new(0));
+        revision.set(1);
+        let first = closed.clone();
+        assert!(!controller.request_close_with(move || first.set(1)));
+        let second = closed.clone();
+        assert!(!controller.request_close_with(move || second.set(2)));
+        complete_pending(&controller.state, &controller.open_panel);
+        assert_eq!(closed.get(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn save_as_prevents_competing_writes_revert_and_close() {
+        let root = temporary_directory();
+        let path = root.join("original.txt");
+        fs::write(&path, "original").unwrap();
+        let revision = Rc::new(Cell::new(0));
+        let controller = controller(revision.clone(), &root);
+        controller.open_path(&path);
+        revision.set(1);
+        controller.save_as();
+        assert!(controller.save_panel.is_visible());
+        assert_eq!(controller.request_save(), SaveRequest::Busy);
+        assert!(!controller.autosave());
+        assert!(!controller.revert());
+        assert!(!controller.request_close());
+        assert!(controller.state.confirmation_window.get().is_none());
+        assert!(controller.is_edited());
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn immediate_save_failure_cancels_the_old_continuation() {
+        let root = temporary_directory();
+        let controller = DocumentController::new(
+            DocumentInfo::at(root.join("note.txt"), DocumentMetadata::new("Text", "UTF-8")),
+            Some(root.clone()),
+            || 1,
+            |_| Ok(DocumentMetadata::new("Text", "UTF-8")),
+            |_| Err("snapshot rejected".into()),
+        );
+        controller.state.pending.set(PendingAction::Open);
+        *controller.state.pending_open.borrow_mut() = Some(Box::new(|| panic!("stale open")));
+        assert!(save_current_document(&controller.state, &controller.operations).is_err());
+        assert_eq!(controller.state.pending.get(), PendingAction::None);
+        assert!(controller.state.pending_open.borrow().is_none());
         fs::remove_dir_all(root).unwrap();
     }
 
