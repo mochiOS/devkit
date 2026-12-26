@@ -24,6 +24,29 @@ fn artifact(idl: &str, operations: &str, constraints: &str) -> eac::Result<Vec<u
     )
 }
 
+#[test]
+fn local_references_are_scoped_and_typed() {
+    let compile_body = |body: &str| {
+        let text = CONSTRAINTS.replace("if (count > 9u)", body);
+        artifact(IDL, OPERATIONS, &text)
+    };
+    let code = compile_body("uint64_t *const p = &count; *p = *p + 1u; if (*p > 9u)").unwrap();
+    assert!(code.windows(5).any(|w| w == [0x82, 4, 1, 0x81, 5]));
+    assert!(code.windows(2).any(|w| w == [0x81, 6]));
+
+    for body in [
+        "uint32_t *const p = &count; if (*p > 9u)",
+        "uint64_t *const p = &state; if (*p > 9u)",
+        "uint64_t *const p = &count; if (p > 9u)",
+        "uint64_t *const p = &count; p = &count; if (*p > 9u)",
+        "const uint64_t *const p = &count; *p = 1u; if (*p > 9u)",
+        "const uint64_t n = 0u; uint64_t *const p = &n; if (*p > 9u)",
+        "{ uint64_t *const p = &count; } if (*p > 9u)",
+    ] {
+        assert!(compile_body(body).is_err(), "{body}");
+    }
+}
+
 fn run(directory: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_eac"))
         .current_dir(directory)

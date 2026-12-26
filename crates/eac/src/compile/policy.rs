@@ -38,6 +38,13 @@ struct Binding {
     initialized: bool,
 }
 
+// 参照先の初期化状態は元の変数だけが持つ。
+struct LocalReference {
+    name: String,
+    variable: usize,
+    read_only: bool,
+}
+
 struct Initialization {
     query_fields: Vec<bool>,
     locals: Vec<bool>,
@@ -65,6 +72,7 @@ struct Expr {
 enum Node {
     Constant(Literal),
     Local(usize),
+    Dereference(usize),
     Field(Box<Expr>, usize),
     Unary(u8, Box<Expr>),
     Binary(u8, bool, Box<Expr>, Box<Expr>),
@@ -78,7 +86,7 @@ enum Node {
 impl Expr {
     fn new(ty: &str, node: Node) -> Result<Self> {
         let (depth, stack, has_side_effect) = match &node {
-            Node::Constant(_) | Node::Local(_) => (1, 1, false),
+            Node::Constant(_) | Node::Local(_) | Node::Dereference(_) => (1, 1, false),
             Node::Field(inner, _)
             | Node::Unary(_, inner)
             | Node::Host(_, inner)
@@ -144,6 +152,10 @@ impl Expr {
         match self.node {
             Node::Constant(value) => code.push(Instruction::Constant(self.ty, value)),
             Node::Local(slot) => code.push(Instruction::Index(0x02, slot)),
+            Node::Dereference(slot) => {
+                code.push(Instruction::Index(0x04, slot));
+                code.push(Instruction::Simple(0x05));
+            }
             Node::Field(base, field) => {
                 let kind = base.ty.clone();
                 base.emit(code);
@@ -233,6 +245,7 @@ pub(super) fn parse(
             entry,
             entries,
             variables: Vec::new(),
+            references: Vec::new(),
             output: None,
             function: Function {
                 params: Vec::new(),
@@ -252,6 +265,7 @@ struct Compiler<'a, 's> {
     entry: &'a Entry,
     entries: &'a BTreeMap<String, Entry>,
     variables: Vec<(String, Binding)>,
+    references: Vec<LocalReference>,
     output: Option<Output>,
     function: Function,
 }
@@ -407,6 +421,7 @@ impl Compiler<'_, '_> {
     fn validate_name(&self, name: &str) -> Result<()> {
         if name.starts_with("ea_")
             || self.binding(name).is_some()
+            || self.references.iter().any(|r| r.name == name)
             || self
                 .output
                 .as_ref()
@@ -465,11 +480,11 @@ impl Compiler<'_, '_> {
         }
     }
 
-    fn query_assignment(&mut self) -> Result<()> {
+    fn query_assignment(&mut self, indirect: bool) -> Result<()> {
         let output = self.output.as_ref().expect("Query output");
         let (slot, mut kind) = (output.slot, output.kind.clone());
         let mut members = Vec::new();
-        if self.tokens.eat("*") {
+        if indirect {
             self.tokens.expect(&output.name)?;
         } else {
             self.tokens.expect(&output.name)?;
@@ -552,6 +567,45 @@ impl Compiler<'_, '_> {
         Ok(())
     }
 
+    fn local_reference(&mut self, ty: &str, read_only: bool) -> Result<()> {
+        self.tokens.expect("const")?;
+        let name = self.tokens.identifier()?;
+        self.validate_name(name)?;
+        self.tokens.expect("=")?;
+        self.tokens.expect("&")?;
+        let target = self.tokens.identifier()?;
+        self.tokens.expect(";")?;
+
+        let variable = self
+            .variables
+            .iter()
+            .position(|(key, value)| {
+                key == target && !value.pointer && value.ty == ty && (read_only || !value.read_only)
+            })
+            .ok_or_else(|| self.tokens.error("expected a compatible local variable"))?;
+        self.references.push(LocalReference {
+            name: name.into(),
+            variable,
+            read_only,
+        });
+        Ok(())
+    }
+
+    fn referent(&self, name: &str, write: bool) -> Result<&Binding> {
+        let reference = self
+            .references
+            .iter()
+            .find(|r| r.name == name && !(write && r.read_only))
+            .ok_or_else(|| self.tokens.error("expected an accessible local reference"))?;
+        let (_, binding) = &self.variables[reference.variable];
+        if !write && !binding.initialized {
+            return Err(self
+                .tokens
+                .error("read through uninitialized local reference"));
+        }
+        Ok(binding)
+    }
+
     fn binding(&self, name: &str) -> Option<&Binding> {
         self.variables
             .iter()
@@ -566,6 +620,7 @@ impl Compiler<'_, '_> {
         }
         self.tokens.expect("{")?;
         let count = self.variables.len();
+        let references = self.references.len();
         let mut returns = false;
         while !self.tokens.eat("}") {
             if returns {
@@ -575,6 +630,7 @@ impl Compiler<'_, '_> {
             }
             returns = self.statement(level + 1, true)?;
         }
+        self.references.truncate(references);
         self.variables.truncate(count);
         Ok(returns)
     }
@@ -665,13 +721,17 @@ impl Compiler<'_, '_> {
             return Ok(false);
         }
 
+        let indirect = self.tokens.eat("*");
         if self
             .output
             .as_ref()
-            .is_some_and(|output| self.tokens.at("*") || self.tokens.at(&output.name))
+            .is_some_and(|output| self.tokens.at(&output.name))
         {
-            self.query_assignment()?;
+            self.query_assignment(indirect)?;
             return Ok(false);
+        }
+        if indirect {
+            return self.assign_local(true);
         }
         let read_only = self.tokens.eat("const");
         let token = self.tokens.peek();
@@ -682,6 +742,10 @@ impl Compiler<'_, '_> {
                 return Err(self.tokens.error("unsupported local declaration"));
             }
             self.tokens.next();
+            if self.tokens.eat("*") {
+                self.local_reference(&kind, read_only)?;
+                return Ok(false);
+            }
             let name = self.tokens.identifier()?;
             if self.binding(name).is_some() {
                 return Err(self
@@ -727,11 +791,17 @@ impl Compiler<'_, '_> {
         if read_only {
             return Err(self.tokens.error("unsupported const declaration"));
         }
+        self.assign_local(false)
+    }
+
+    fn assign_local(&mut self, indirect: bool) -> Result<bool> {
         let name = self.tokens.identifier()?;
-        let binding = self.binding(name).ok_or_else(|| {
-            self.tokens
-                .error("unsupported statement or undeclared variable")
-        })?;
+        let binding = if indirect {
+            self.referent(name, true)?
+        } else {
+            self.binding(name)
+                .ok_or_else(|| self.tokens.error("expected an assignable local"))?
+        };
         if binding.read_only {
             return Err(self
                 .tokens
@@ -742,8 +812,17 @@ impl Compiler<'_, '_> {
         let value = self.expression(1, 0)?;
         let value = self.convert(value, &ty)?;
         self.tokens.expect(";")?;
+        let store = if indirect {
+            if value.stack >= 256 {
+                return Err(Error::Limit);
+            }
+            self.function.code.push(Instruction::Index(0x04, slot));
+            Instruction::Simple(0x06)
+        } else {
+            Instruction::Index(0x03, slot)
+        };
         value.emit(&mut self.function.code);
-        self.function.code.push(Instruction::Index(0x03, slot));
+        self.function.code.push(store);
         self.initialize(slot);
         Ok(false)
     }
@@ -795,7 +874,11 @@ impl Compiler<'_, '_> {
         if level > MAX_NESTING {
             return Err(Error::Limit);
         }
-        let mut left = if self.tokens.eat("!") {
+        let mut left = if self.tokens.eat("*") {
+            let name = self.tokens.identifier()?;
+            let binding = self.referent(name, false)?;
+            Expr::new(&binding.ty, Node::Dereference(binding.slot))?
+        } else if self.tokens.eat("!") {
             let inner = self.expression(8, level + 1)?;
             Expr::new(
                 BOOL,
