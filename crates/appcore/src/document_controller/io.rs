@@ -246,17 +246,9 @@ fn replace_direct(
 }
 
 fn read_file(file: &mut File, maximum: usize) -> io::Result<Vec<u8>> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::new();
-    let mut buffer = [0; 8192];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 { return Ok(bytes); }
-        if count > maximum.saturating_sub(bytes.len()) {
-            return Err(io::Error::new(io::ErrorKind::FileTooLarge, "Document exceeds its size limit"));
-        }
-        bytes.extend_from_slice(&buffer[..count]);
-    }
+    file.rewind()?;
+    let length = file.metadata().ok().map(|metadata| metadata.len());
+    crate::document::reader::read_bounded(length, maximum, |buffer| file.read(buffer))
 }
 
 /// ワーカーで動く文書形式の読み書きです。UIのStateを保持しないでください。

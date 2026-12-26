@@ -8,6 +8,8 @@
 use crate::{Error, Result};
 
 mod icons;
+#[cfg(feature = "ui")]
+pub(crate) mod reader;
 #[cfg(any(target_os = "linux", target_os = "mochios"))]
 pub mod thumbnail;
 #[cfg(any(target_os = "linux", target_os = "mochios"))]
@@ -61,30 +63,15 @@ pub struct OpenedDocument {
 impl OpenedDocument {
     #[cfg(target_os = "mochios")]
     pub fn read_to_end_limited(&self, maximum: usize) -> std::io::Result<Vec<u8>> {
-        mochi_user_platform::handle::seek(
-            self.handle.handle(),
-            0,
-            mochi_user_platform::handle::HANDLE_SEEK_START,
-        )
-        .map_err(|error| std::io::Error::from_raw_os_error(error.raw().unsigned_abs() as i32))?;
-        let mut bytes = Vec::new();
-        let mut buffer = [0u8; 64 * 1024];
-        loop {
-            let read = mochi_user_platform::handle::read(self.handle.handle(), &mut buffer)
-                .map_err(|error| {
-                    std::io::Error::from_raw_os_error(error.raw().unsigned_abs() as i32)
-                })?;
-            if read == 0 {
-                return Ok(bytes);
-            }
-            if bytes.len().saturating_add(read) > maximum {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::FileTooLarge,
-                    "document exceeds the size limit",
-                ));
-            }
-            bytes.extend_from_slice(&buffer[..read]);
-        }
+        use mochi_user_platform::handle::{self, HANDLE_SEEK_END, HANDLE_SEEK_START};
+        let handle = self.handle.handle();
+        let length = handle::seek(handle, 0, HANDLE_SEEK_END).ok();
+        handle::seek(handle, 0, HANDLE_SEEK_START)
+            .map_err(|error| std::io::Error::from_raw_os_error(error.raw().unsigned_abs() as i32))?;
+        reader::read_bounded(length, maximum, |buffer| {
+            handle::read(handle, buffer)
+                .map_err(|error| std::io::Error::from_raw_os_error(error.raw().unsigned_abs() as i32))
+        })
     }
 
     #[cfg(not(target_os = "mochios"))]
