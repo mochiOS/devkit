@@ -21,6 +21,16 @@ for line in (kit / 'toolchain.mk').read_text().splitlines():
     if match:
         key, op, value = match.groups()
         values[key] = (values.get(key, '') + ' ' if op == '+=' else '') + value
+# These bindings are expanded in shell commands. Use the workspace's locked
+# release metadata and reject invalid values before writing any context.
+version_file = Path(os.environ.get('MDP_VERSION_FILE', root / 'version.toml'))
+version = tomllib.loads(version_file.read_text())
+release, build = version.get('release'), version.get('build')
+if not isinstance(release, str) or not re.fullmatch(r'[0-9][0-9A-Za-z.+_-]*', release):
+    raise ValueError(f'Invalid release in {version_file}')
+if type(build) is not int or build < 0:
+    raise ValueError(f'Invalid build number in {version_file}')
+values.update(MOCHIOS_VERSION=release, MOCHIOS_BUILD_NUMBER=str(build))
 values['SIGNING_CARGO_PATCHES'] = '--config ' + shlex.quote('patch.\"https://github.com/mochiOS/syscalls\".mochios-certificate.path=' + json.dumps(str(root / 'user/crates/certificate')))
 values.update(
     MSIGN='$(HOST_TOOLS_DIR)/release/msign',

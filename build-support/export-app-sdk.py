@@ -4,7 +4,6 @@ import argparse
 import json
 import pathlib
 import shlex
-import tomllib
 import os
 import re
 
@@ -37,14 +36,13 @@ def export(root, sdk, output):
     # fingerprints the complete sequence, including path remapping.
     bindings.update(ROOT=str(root), RUST_SDK=str(sdk))
     flags = shlex.split(expanded(bindings['RUST_LINK_FLAGS']).replace('${HOME}', str(pathlib.Path.home())))
-    version = tomllib.loads((root / 'version.toml').read_text())
     result = dict(format=1, sdk=str(sdk), cargo=str(overlay / 'bin/cargo'), rustc=str(overlay / 'bin/rustc'),
                   rustdoc=str(overlay / 'bin/rustdoc'), target=str(sdk / 'share/x86_64-unknown-mochios.json'),
                   target_dir=str(root / 'out/cache/rust/target'), rustflags=flags, cargo_config=patches,
                   appcore=str(root / 'tools/devkit/crates/appcore'),
                   fonts={name: str(pathlib.Path(bindings.get('FONT_ASSETS',str(root/'libraries/fonts/out/fonts'))) / file) for name, file in
                          [('VIEWKIT_UI_FONT_PATH', 'InterVariable.ttf'), ('VIEWKIT_MONOSPACE_FONT_PATH', 'UDEVGothic-Regular.ttf'), ('VIEWKIT_JAPANESE_FONT_PATH', 'IBMPlexSansJP-Regular.ttf')]},
-                  versions={'MOCHIOS_VERSION': str(version.get('release', '26.0.0')), 'MOCHIOS_BUILD_NUMBER': str(version.get('build', 0))})
+                  versions={key: bindings[key] for key in ('MOCHIOS_VERSION', 'MOCHIOS_BUILD_NUMBER')})
     output.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(result, indent=2) + '\n'
     if not output.exists() or output.read_text() != text:
