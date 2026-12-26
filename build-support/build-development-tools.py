@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import tomllib
 
 VERSION = '18.1.8'
 ARCHIVE = f'llvm-project-{VERSION}.src.tar.xz'
@@ -68,12 +69,26 @@ def outputs(paths):
     return [identity(p) for p in files(*paths)]
 
 
+def cargo_lock_input(data):
+    """Ignore only permutations of Cargo's trailing unused-patch records."""
+    header = b'\n[[patch.unused]]\n'
+    prefix, *records = data.split(header)
+    if len(records) < 2:
+        return data
+    # Never reorder other TOML sections or drop duplicate patches. Fall back
+    # to the original bytes if Cargo changes the layout or parsing fails.
+    try:
+        unused = tomllib.loads(data.decode())['patch']['unused']
+        if [tomllib.loads(record.decode()) for record in records] != unused:
+            return data
+    except (ValueError, KeyError, TypeError):
+        return data
+    return header.join([prefix, *sorted(records)])
+
+
 def input_identity(path):
-    # Cargo atomically replaces lockfiles. Keep every resulting change and
-    # compare this small generated input by content, independently of its inode.
     if path.name == 'Cargo.lock':
-        with path.open('rb') as stream:
-            return [str(path), hashlib.file_digest(stream, 'sha256').hexdigest()]
+        return [str(path), hashlib.sha256(cargo_lock_input(path.read_bytes())).hexdigest()]
     return identity(path)
 
 

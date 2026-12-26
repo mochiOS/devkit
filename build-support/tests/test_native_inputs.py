@@ -39,5 +39,35 @@ class NativeSDKInputs(unittest.TestCase):
                 build.validate_sdk_inputs(root / 'actual', root / 'expected')
 
 
+class NativeCargoInputs(unittest.TestCase):
+    graph = b'version = 4\n\n[[package]]\nname = "tool"\nversion = "1.0.0"\n'
+    first = b'\n[[patch.unused]]\nname = "libc"\nversion = "0.2.190"\n'
+    second = b'\n[[patch.unused]]\nname = "viewkit"\nversion = "2.0.0"\n'
+
+    def identity(self, data):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'Cargo.lock'
+            path.write_bytes(data)
+            identity = build.input_identity(path)
+            self.assertEqual(path.read_bytes(), data)
+            return identity[1]
+
+    def test_unused_patch_order_is_ignored_but_multiplicity_is_not(self):
+        before = self.identity(self.graph + self.first + self.second + self.first)
+        self.assertEqual(before, self.identity(self.graph + self.first * 2 + self.second))
+        self.assertNotEqual(before, self.identity(self.graph + self.first + self.second))
+
+    def test_patch_and_package_changes_invalidate_cache(self):
+        data = self.graph + self.first + self.second
+        before = self.identity(data)
+        for version in (b'1.0.0', b'2.0.0'):
+            self.assertNotEqual(before, self.identity(data.replace(version, b'3.0.0')))
+
+    def test_malformed_or_mixed_sections_keep_original_bytes(self):
+        for suffix in (b'[', b'\n[metadata]\nkey = "value"\n'):
+            data = self.graph + self.second + self.first + suffix
+            self.assertEqual(build.cargo_lock_input(data), data)
+
+
 if __name__ == '__main__':
     unittest.main()
