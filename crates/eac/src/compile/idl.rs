@@ -506,21 +506,9 @@ impl Schema {
             pending.extend(kind.dependencies().cloned());
             self.types.insert(name, kind);
         }
-        // 関係の両端の型だけでは、生成する API の引数となる参照型を解決できない。
-        let endpoints: BTreeSet<_> = self
-            .types
-            .values()
-            .filter_map(|ty| match ty {
-                Type::Record {
-                    protection: Some(Protection::Relation { endpoints, .. }),
-                    ..
-                } => Some(endpoints),
-                _ => None,
-            })
-            .flatten()
-            .cloned()
-            .collect();
-        if endpoints.is_empty() {
+        // 関係の端点と単独の保護対象は、どちらも定義元の参照型で操作する。
+        // 対象を読み込んだ後に照合し、未使用の型や他モジュールの別名は取り込まない。
+        if !self.types.values().any(Type::is_object) {
             return Ok(());
         }
 
@@ -533,9 +521,10 @@ impl Schema {
                 continue;
             }
             let target = target.text()?;
-            if endpoints.contains(target)
-                && imports.module_of(target, module) == imports.module_of(name, module)
-            {
+            if imports.module_of(target, module) != imports.module_of(name, module) {
+                continue;
+            }
+            if self.types.get(target).is_some_and(Type::is_object) {
                 self.types
                     .insert(name.to_owned(), Type::Reference(target.to_owned()));
             }
@@ -890,6 +879,16 @@ struct ValueLayout {
 }
 
 impl Type {
+    fn is_object(&self) -> bool {
+        matches!(
+            self,
+            Self::Record {
+                protection: Some(Protection::Object { .. }),
+                ..
+            }
+        )
+    }
+
     fn dependencies(&self) -> impl Iterator<Item = &String> {
         let (fields, target) = match self {
             Self::Record { fields, .. } => (fields.as_slice(), None),

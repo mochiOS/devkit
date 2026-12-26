@@ -260,8 +260,7 @@ fn rejects_modified_imported_descriptors_even_when_the_signature_matches() {
     );
 }
 
-#[test]
-fn imported_relation_resolves_the_declared_endpoint_wrappers() {
+fn object_provider() -> Vec<u8> {
     let provider = CONTRACT_IDL.replace(
         "struct Limit",
         r#"
@@ -277,8 +276,44 @@ fn imported_relation_resolves_the_declared_endpoint_wrappers() {
         struct Limit"#,
     );
     let unsigned = build("::contract", "1.0.0", &provider, CONTRACT_C, &[]).unwrap();
-    let signed = sign(&unsigned, &SigningKey::from_bytes(&[7; 32])).unwrap();
+    sign(&unsigned, &SigningKey::from_bytes(&[7; 32])).unwrap()
+}
 
+#[test]
+fn imported_object_resolves_its_declared_reference_without_a_relation() {
+    let signed = object_provider();
+    let idl = CONSUMER_IDL.replace(
+        "@ea::query",
+        "@ea::query\n        @ea::reads(\"::contract::Item\")",
+    );
+    let body = CONSUMER_C.replace(
+        "out->observed = request->actual;",
+        r#"
+    ea_contract_Handle_t selected;
+    if (ea_contract_Item_ref_at(ea_context_before(ctx), 0u, &selected) != Ok)
+        return Error;
+    ea_contract_Item_t item = {0u};
+    if (ea_contract_Item_read(ea_context_before(ctx), selected, &item) != Ok)
+        return Error;
+    out->observed = item.state;"#,
+    );
+    build("::consumer", "1.0.0", &idl, &body, &[&signed]).unwrap();
+    let header = eac::bind_c(
+        Some("::consumer"),
+        &[Source {
+            name: "consumer.idl",
+            text: &idl,
+        }],
+        &[&signed],
+    )
+    .unwrap();
+    assert!(header.contains("ea_contract_Handle_t"));
+    assert!(!header.contains("ea_contract_PairRef_t"));
+}
+
+#[test]
+fn imported_relation_resolves_the_declared_endpoint_wrappers() {
+    let signed = object_provider();
     let idl = CONSUMER_IDL.replace(
         "@ea::query",
         "@ea::query\n        @ea::reads(\"::contract::Pair\")",
