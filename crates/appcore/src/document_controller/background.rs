@@ -237,7 +237,7 @@ impl DocumentController {
     ///
     /// 未保存なら通常の保存確認を通します。Okは受付済みを表し、読み込み完了ではありません。
     /// ## Errors
-    /// new_background以外のコントローラー、I/O実行中はErrです。
+    /// new_background以外のコントローラー、I/O実行中、パネルや確認の表示中はErrです。
     /// 読み込み失敗は後で標準エラー表示とstatusに反映します。
     pub fn open_file(&self, file: DocumentFile) -> Result<(), String> {
         let language = self.state.language;
@@ -245,6 +245,12 @@ impl DocumentController {
             return Err(
                     language.text("A document operation is already running.", "書類を処理中です。").into(),
                 );
+        }
+        if self.is_presenting() {
+            return Err(language.text(
+                "Finish the current dialog before opening another document.",
+                "現在のダイアログを閉じてから、もう一度書類を開いてください。",
+            ).into());
         }
         let read = self
             .operations
@@ -272,7 +278,7 @@ impl DocumentController {
     /// new_backgroundではオープン・読み取りをワーカーで実行します。戻った時点で
     /// 完了したとは限りません。失敗はstatusと標準エラー表示に反映します。
     pub fn open_path(&self, path: impl Into<PathBuf>) {
-        if self.is_busy() {
+        if self.is_busy() || self.is_presenting() {
             return;
         }
         let path = path.into();

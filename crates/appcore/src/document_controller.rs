@@ -292,7 +292,7 @@ impl DocumentController {
 
     /// 未保存確認を通してOpenPanelを表示します。I/O実行中は要求を受け付けません。
     pub fn open(&self) {
-        if self.is_busy() {
+        if self.is_busy() || self.is_presenting() {
             return;
         }
         self.state.pending_open.borrow_mut().take();
@@ -745,6 +745,33 @@ mod tests {
         revision.set(1);
         assert!(!controller.request_close());
         assert!(controller.is_presenting());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incoming_documents_do_not_replace_a_pending_open_or_close() {
+        let root = temporary_directory();
+        let revision = Rc::new(Cell::new(0));
+        let controller = controller(Rc::clone(&revision), &root);
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let received = Rc::clone(&opened);
+        *controller.operations.received.borrow_mut() = Some(Rc::new(move |file| {
+            received.borrow_mut().push(file.path().to_owned());
+            Ok(())
+        }));
+        revision.set(1);
+        let first = root.join("first.txt");
+        let second = root.join("second.txt");
+        controller.open_file(DocumentFile::create(&first).unwrap()).unwrap();
+        assert!(controller.open_file(DocumentFile::create(&second).unwrap()).is_err());
+        controller.open_path(&second);
+        controller.open();
+        complete_pending(&controller.state, &controller.open_panel);
+        assert_eq!(*opened.borrow(), vec![first]);
+        assert!(!controller.request_close());
+        assert!(controller.open_file(DocumentFile::create(&second).unwrap()).is_err());
+        assert!(controller.state.pending_open.borrow().is_none());
+        assert_eq!(controller.state.pending.get(), PendingAction::Close);
         fs::remove_dir_all(root).unwrap();
     }
 
