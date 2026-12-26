@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from sdk_storage import previous_tree, share_file
 
 root=Path(os.environ['MDP_CONTEXT']).resolve()
 sys.path.insert(0,str(root/'tools/mdp/src'))
@@ -34,7 +35,11 @@ lock=directory/'assembly.lock';atomic_json(lock,configuration)
 areas={'sdk','system'} if args.kind=='native' else {'sdk-shared','system','host-tools'}
 identity,layout=verified_layout(lock,areas)
 output=root/'out/sdk/contexts'/identity
-if not output.exists():assemble(lock,output,areas)
+bindings=root/('out/cache/mdp/'+args.kind+'-bindings.json')
+previous=None
+if not output.exists():
+    previous=previous_tree(bindings,output.parent,args.kind)
+    assemble(lock,output,areas)
 
 # A cache hit still has to match every installed file, alias and mode. Extra
 # headers or libraries would change the compiler's search results as well.
@@ -58,7 +63,11 @@ for path in tree.rglob('*'):
         raise ValueError(f'SDK file changed: {name}')
     mode=expected['mode'] & 0o555
     if path.stat().st_mode & 0o7777 != mode:
+        if path.stat().st_nlink != 1:
+            raise ValueError(f'Shared SDK file mode changed: {name}')
         path.chmod(mode)
+    if previous and mode==0o444:
+        share_file(tree,previous,name,expected['sha256'])
 if remaining:
     raise ValueError(f'Missing SDK file: {min(remaining)}')
 if args.kind=='native':
@@ -89,4 +98,4 @@ else:
         elif not path.is_symlink() or path.readlink()!=target:
             raise ValueError(f'SDK library link changed: {name}')
     values={'SHARED_SDK':str(output/'tree/sdk-shared/sdk'),'WEBKIT_PREFIX':str(output/'link-prefix'),'MSIGN':str(output/'tree/host-tools/msign'),'MPACK':str(output/'tree/host-tools/mpack')}
-atomic_json(root/('out/cache/mdp/'+args.kind+'-bindings.json'),values)
+atomic_json(bindings,values)
