@@ -281,6 +281,24 @@ fn save_as_only_closes_after_successful_background_completion() {
     assert!(!f.controller.is_edited());
     assert_eq!(f.controller.info().path, Some(f.root.join("new.txt")));
 }
+#[cfg(unix)]
+#[test]
+fn replacing_a_document_outside_the_editor_keeps_the_buffer_dirty() {
+    let f = Fixture::new(Format::default(), false);
+    let path = f.root.join("note.txt");
+    f.controller.open_path(path.clone());
+    f.pump();
+    f.edit("unsaved edits");
+    let replacement = f.root.join("other.txt");
+    fs::write(&replacement, "external version").unwrap();
+    fs::rename(replacement, &path).unwrap();
+    assert_eq!(f.controller.request_save(), SaveRequest::Started);
+    f.pump();
+    assert!(f.controller.is_edited());
+    assert_eq!(*f.text.borrow(), "unsaved edits");
+    assert_eq!(fs::read(path).unwrap(), b"external version");
+}
+
 #[test]
 fn owned_file_does_not_follow_path_replacement_and_limits_reads() {
     let f = Fixture::new(Format::default(), false);

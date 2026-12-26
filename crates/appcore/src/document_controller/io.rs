@@ -169,6 +169,20 @@ impl DocumentFile {
     }
 }
 
+fn linked_length(file: &File) -> io::Result<u64> {
+    let metadata = file.metadata()?;
+    // Keep following renames through the open descriptor. Once the last
+    // link is gone a successful fsync no longer means the document was saved.
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&metadata) == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "The original file was removed. Use Save As to keep your changes.",
+        ));
+    }
+    Ok(metadata.len())
+}
+
 // The path is display-only: it may already point to a different document.
 // Complete and sync growth before overwriting any existing bytes. This covers
 // allocation failures, not atomic replacement of a descriptor on power loss.
@@ -177,7 +191,7 @@ fn replace_direct(
     bytes: &[u8],
     write_and_sync: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    let original = file.metadata()?.len();
+    let original = linked_length(file)?;
     let target = bytes.len() as u64;
     let prefix = if target > original {
         file.seek(SeekFrom::Start(original))?;
@@ -188,7 +202,7 @@ fn replace_direct(
             return Err(error);
         }
         if prefix.is_empty() {
-            return Ok(());
+            return linked_length(file).map(|_| ());
         }
         prefix
     } else {
@@ -199,7 +213,8 @@ fn replace_direct(
     if target < original {
         file.set_len(target)?;
     }
-    file.sync_all()
+    file.sync_all()?;
+    linked_length(file).map(|_| ())
 }
 
 fn read_file(file: &mut File, maximum: usize) -> io::Result<Vec<u8>> {
@@ -257,6 +272,19 @@ impl<F: DocumentFormat> DocumentIo<F> {
 #[cfg(test)]
 mod direct_save_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn unlink_during_sync_cannot_be_reported_as_a_successful_save() {
+        let path = std::env::temp_dir().join(format!("appcore-unlink-{}", std::process::id()));
+        let mut file = File::create_new(&path).unwrap();
+        let error = replace_direct(&mut file, b"new document", |file, data| {
+            file.write_all(data)?;
+            std::fs::remove_file(&path)?;
+            file.sync_all()
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn failed_growth_preserves_original_before_retry() {
