@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -34,6 +35,68 @@ def tool(name):
     path = Path(shutil.which(name) or name).absolute()
     required(path)
     return str(path)
+
+
+def fingerprint(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def tree_digest(root):
+    """Include every name and mode. Decline reuse for links and special files."""
+    if root.is_symlink() or not root.is_dir():
+        return None
+    entries = []
+    def visit(directory):
+        for path in sorted(directory.iterdir()):
+            mode = path.lstat().st_mode
+            if stat.S_ISREG(mode):
+                content = digest(path)
+            elif stat.S_ISDIR(mode):
+                if not visit(path):
+                    return False
+                content = None
+            else:
+                return False
+            entries.append((path.relative_to(root).as_posix(), mode, content))
+        return True
+    return fingerprint(entries) if visit(root) else None
+
+
+def build_key(sdk, runtime, cc, lld, msign, patches, env):
+    # Native SDK paths can change when unrelated Rust frameworks are rebuilt.
+    # Key on the actual native inputs instead of the parent SDK context id.
+    sdk_hash = tree_digest(sdk)
+    headers = tree_digest(ROOT / "user/libc-port/include")
+    if not sdk_hash or not headers:
+        return None
+    programs = [cc, lld[0], msign, "ar", "ranlib", "tic", "patch", "make",
+                "python3", "cc", "strip", "sh", "sed", "awk"]
+    for component in ("cc1", "as"):
+        programs.append(subprocess.check_output(
+            [cc, "-print-prog-name=" + component], text=True, env=env).strip())
+    sources = [HERE / "build.py", HERE / "cc.py", HERE / "sources.toml", *patches]
+    return fingerprint({
+        "port": [(path.name, digest(path)) for path in sources],
+        "sdk": sdk_hash, "headers": headers, "runtime": digest(runtime),
+        "objects": [digest(ROOT / f"user/runtime/{name}.c")
+                    for name in ("newlib_reent", "newlib_ioctl")],
+        "tools": [(Path(name).name, digest(tool(name))) for name in programs],
+        "linker_flags": lld[1:], "environment": env,
+    })
+
+
+def matches_stage(out, key, ready):
+    if not key or not ready:
+        return False
+    stage = out / "stage"
+    try:
+        record = json.loads((out / "build.json").read_text())
+        return (isinstance(record, dict) and record.get("inputs") == key
+                and record.get("stage_sha256") is not None
+                and tree_digest(stage) == record["stage_sha256"]
+                and ready == record.get("vim_sha256") == digest(stage / "system/bin/vim"))
+    except (OSError, ValueError):
+        return False
 
 
 def build(args):
@@ -71,11 +134,9 @@ def build(args):
     (out / ".vim-port").touch()
     with (out / "build.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        (out / ".ready").unlink(missing_ok=True)
-        work = out / "work"
-        if work.exists():
-            shutil.rmtree(work)
-        work.mkdir()
+        ready = out / ".ready"
+        previous = ready.read_bytes().strip().decode("ascii", errors="replace") if ready.is_file() else None
+        ready.unlink(missing_ok=True)
         downloads = args.downloads.resolve()
         downloads.mkdir(parents=True, exist_ok=True)
         pins = tomllib.loads((HERE / "sources.toml").read_text())
@@ -90,23 +151,31 @@ def build(args):
                     fetched.rename(archive)
             if digest(archive) != pin["sha256"]:
                 raise ValueError(f"cached source checksum mismatch: {archive}")
-            with tarfile.open(archive) as source:
-                source.extractall(work, filter="data")
 
         patches = sorted((HERE / "patches").glob("*.patch"))
+        # Keep shell overrides and unrelated MDP state out of configure and make.
+        env = {name: os.environ[name] for name in ("PATH", "SOURCE_DATE_EPOCH") if name in os.environ}
+        env.update(LC_ALL="C", TZ="UTC", CONFIG_SITE="/dev/null", PKG_CONFIG="/usr/bin/false",
+                   AR=tool("ar"), RANLIB=tool("ranlib"))
+        key = build_key(sdk, runtime, cc, lld, msign, patches, env)
+        if matches_stage(out, key, previous):
+            subprocess.run([msign, "elf", "verify", out / "stage/system/bin/vim"], check=True)
+            ready.write_text(previous + "\n")
+            print("Vim: reused verified stage", flush=True)
+            return
+
+        work = out / "work"
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir()
+        for pin in pins.values():
+            with tarfile.open(downloads / pin["archive"]) as source:
+                source.extractall(work, filter="data")
         for patch in patches:
             subprocess.run([
                 tool("patch"), "--batch", "--forward", "-p1", "-i", str(patch),
-            ], cwd=work / pins["vim"]["directory"], check=True)
+            ], env=env, cwd=work / pins["vim"]["directory"], check=True)
 
-        env = os.environ.copy()
-        # Host settings must not select host headers, plugins or libraries.
-        for name in (
-            "CC", "CPP", "CFLAGS", "CPPFLAGS", "LDFLAGS", "LIBS", "CPATH",
-            "C_INCLUDE_PATH", "LIBRARY_PATH", "PKG_CONFIG_PATH", "CONFIG_SITE",
-        ):
-            env.pop(name, None)
-        env.update(CONFIG_SITE="/dev/null", PKG_CONFIG="/usr/bin/false", AR=tool("ar"), RANLIB=tool("ranlib"))
         cflags = [
             f"--sysroot={sdk / 'sysroot'}", "-D__mochios__=1", "-D__unix__=1",
             "-D_GNU_SOURCE=1", "-mno-red-zone", "-fno-pie",
@@ -135,7 +204,7 @@ def build(args):
                 subprocess.run([str(arg) for arg in command], cwd=directory, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
 
         host = "x86_64-unknown-none"
-        machine = subprocess.check_output([tool("cc"), "-dumpmachine"], text=True).strip()
+        machine = subprocess.check_output([tool("cc"), "-dumpmachine"], env=env, text=True).strip()
         curses = work / "curses-build"
         curses.mkdir()
         run("ncurses-configure", [
@@ -183,6 +252,7 @@ def build(args):
                 shutil.rmtree(out / "stage")
             stage.rename(out / "stage")
         result = {
+            "inputs": key, "stage_sha256": tree_digest(out / "stage"),
             "sources": pins, "runtime_sha256": digest(runtime),
             "patches": {patch.name: digest(patch) for patch in patches},
             "crt_sha256": digest(sdk / "lib/crt0.o"),
@@ -191,6 +261,7 @@ def build(args):
             "linker": subprocess.check_output([*lld, "--version"], text=True).strip(),
             "sdk_regenerated": False,
         }
+        shutil.rmtree(work)
         (out / "build.json").write_text(json.dumps(result, indent=2) + "\n")
         (out / ".ready").write_text(result["vim_sha256"] + "\n")
         print(f"Vim staged: {out / 'stage'}", flush=True)
