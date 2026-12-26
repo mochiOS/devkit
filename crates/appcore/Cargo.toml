@@ -8,7 +8,7 @@ repository = "https://github.com/mochiOS/devkit"
 
 [lib]
 name = "appcore"
-crate-type = ["rlib", "staticlib", "cdylib"]
+crate-type = ["rlib"]
 
 [features]
 default = ["ui"]

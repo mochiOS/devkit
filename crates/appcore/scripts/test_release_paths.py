@@ -43,7 +43,7 @@ class ReleaseTests(unittest.TestCase):
         (dependency/'absolute.rs').write_text('pub fn source_path() -> &\'static str { file!() }\n')
         (root/'Cargo.toml').write_text('[workspace]\nmembers=["crates/appcore"]\nresolver="2"\n')
         dependency_path=os.path.relpath(dependency,app)
-        (app/'Cargo.toml').write_text('[package]\nname="mochios-appcore"\nversion="0.1.0"\nedition="2021"\n[lib]\nname="appcore"\ncrate-type=["staticlib","cdylib"]\n[dependencies]\nrelease-fixture-dependency={path='+json.dumps(dependency_path)+'}\n')
+        (app/'Cargo.toml').write_text('[package]\nname="mochios-appcore"\nversion="0.1.0"\nedition="2021"\n[lib]\nname="appcore"\ncrate-type=["rlib"]\n[dependencies]\nrelease-fixture-dependency={path='+json.dumps(dependency_path)+'}\n')
         (app/'Kome.toml').write_text('[package]\nname="appcore"\nversion="0.1.0"\n')
         (root/'LICENSE').write_text('release fixture only\n');(app/'README.md').write_text('release fixture only\n')
         for name in ['mochios.h','mochios_abi.h']:(app/'include'/name).write_text('/* release fixture */\n')

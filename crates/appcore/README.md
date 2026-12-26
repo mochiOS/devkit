@@ -52,6 +52,12 @@ fn main() -> Result<(), ViewKitError> {
 }
 ```
 
+## C libraries
+
+Rust applications depend on the rlib. The release script builds the C libraries separately.
+To build both locally from the devkit root, run
+`cargo rustc -p mochios-appcore --lib --crate-type staticlib,cdylib --release`.
+
 ## Documentation
 
 - [Usage guide](docs/usage.md): documents, storage, background tasks and language bindings.

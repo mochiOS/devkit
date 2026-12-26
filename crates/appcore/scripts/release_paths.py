@@ -76,7 +76,8 @@ def build(workspace, target, output_info):
     c_flags = shlex.join([f'-ffile-prefix-map={source}={destination}' for source, destination in c_maps])
     for key in ['CFLAGS', 'CXXFLAGS']:
         env[key] = (env.get(key, '') + ' ' + c_flags).strip()
-    args = ['cargo', 'build', '--manifest-path', str(workspace / 'Cargo.toml'),
+    args = ['cargo', 'rustc', '--lib', '--crate-type', 'staticlib,cdylib',
+            '--manifest-path', str(workspace / 'Cargo.toml'),
             '--release', '--locked', '-p', 'mochios-appcore', '--target-dir', str(directory)]
     if target:
         args += ['--target', target]
