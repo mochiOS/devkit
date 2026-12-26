@@ -832,6 +832,11 @@ impl SavePanel {
         self.0.show();
     }
 
+    // An error alert can outlive the picker that triggered it.
+    pub(crate) fn is_selecting(&self) -> bool {
+        self.0.state.visible.get()
+    }
+
     pub fn is_visible(&self) -> bool {
         self.0.is_visible()
     }

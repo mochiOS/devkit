@@ -558,15 +558,8 @@ impl View for DocumentController {
             }
         }
         if self.save_panel.is_visible() {
-            let was_visible = true;
             let result = self.save_panel.handle_event(bounds, event, context);
-            if was_visible
-                && !self.save_panel.is_visible()
-                && !self.is_busy()
-                && self.state.pending.get() != PendingAction::None
-            {
-                self.state.pending.set(PendingAction::None);
-            }
+            finish_save_panel(&self.state, &self.save_panel);
             return result;
         }
         if self.open_panel.is_visible() {
@@ -633,6 +626,16 @@ fn present_save_panel(state: &ControllerState, panel: &SavePanel) {
         .and_then(Path::parent)
         .map(Path::to_path_buf);
     panel.show_for(directory.as_deref(), suggested_name);
+    finish_save_panel(state, panel);
+}
+
+// System pickers return synchronously, even on launch failure. Only an inline
+// selection or a submitted background write can still fulfill the request.
+fn finish_save_panel(state: &ControllerState, panel: &SavePanel) {
+    if !state.busy.get() && !panel.is_selecting() {
+        state.pending.set(PendingAction::None);
+        state.pending_open.borrow_mut().take();
+    }
 }
 
 fn save_to_path(
@@ -861,6 +864,29 @@ mod tests {
         assert!(controller.state.confirmation_window.get().is_none());
         assert!(controller.is_edited());
         assert_eq!(fs::read(&path).unwrap(), b"original");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn returning_without_a_selection_releases_deferred_work_only_when_idle() {
+        let root = temporary_directory();
+        let controller = controller(Rc::new(Cell::new(0)), &root);
+        let state = &controller.state;
+        let panel = &controller.save_panel;
+        state.pending.set(PendingAction::Open);
+        *state.pending_open.borrow_mut() = Some(Box::new(|| panic!("stale open")));
+        state.busy.set(true);
+        finish_save_panel(state, panel);
+        assert_eq!(state.pending.get(), PendingAction::Open);
+        assert!(state.pending_open.borrow().is_some());
+        state.busy.set(false);
+        finish_save_panel(state, panel);
+        assert_eq!(state.pending.get(), PendingAction::None);
+        assert!(state.pending_open.borrow().is_none());
+        state.pending.set(PendingAction::Close);
+        present_save_panel(state, panel);
+        assert!(panel.is_selecting());
+        assert_eq!(state.pending.get(), PendingAction::Close);
         fs::remove_dir_all(root).unwrap();
     }
 
