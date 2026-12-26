@@ -225,20 +225,28 @@ impl PanelState {
             }
         };
 
-        let result = if let Some(handler) = self.file_handler.borrow().clone() {
-            let file = match self.mode {
-                Mode::Open if self.allows_editing.get() => crate::DocumentFile::open(&destination),
-                Mode::Open => fs::File::open(&destination).and_then(|file| crate::DocumentFile::from_file(destination.clone(), file, false)),
-                Mode::Save { .. } => crate::DocumentFile::create(&destination),
-            };
-            file.map_err(|e| e.to_string()).and_then(|file| handler(file))
-        } else { (self.handler)(&destination) };
-        match result {
+        match self.deliver_local_file(&destination) {
             Ok(()) => self.dismiss(),
             Err(error) => self
                 .alert
                 .present_error(operation_error_title(self.mode, self.language), error),
         }
+    }
+
+    // Only local pickers own a validated path. The native system picker
+    // supplies an already authorized handle and must not reopen by path.
+    fn deliver_local_file(&self, destination: &Path) -> Result<(), String> {
+        let Some(handler) = self.file_handler.borrow().clone() else {
+            return (self.handler)(destination);
+        };
+        let file = match self.mode {
+            Mode::Open if self.allows_editing.get() => crate::DocumentFile::open(destination),
+            Mode::Open => fs::File::open(destination).and_then(|file| {
+                crate::DocumentFile::from_file(destination.to_owned(), file, false)
+            }),
+            Mode::Save { .. } => crate::DocumentFile::create(destination),
+        };
+        handler(file.map_err(|error| error.to_string())?)
     }
 }
 

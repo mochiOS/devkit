@@ -85,8 +85,7 @@ pub(super) fn show(panel: &FilePanel) -> Result<(), String> {
                     }
                     return Ok(());
                 };
-                let result = validate_selection(&panel.state, &path)
-                    .and_then(|path| (panel.state.handler)(&path));
+                let result = deliver_selection(&panel.state, &path);
                 let succeeded = result.is_ok();
                 connection
                     .send(Packet::FilePanelOperation {
@@ -147,6 +146,11 @@ fn configuration(panel: &FilePanel) -> Result<Vec<u8>, String> {
     Ok(configuration)
 }
 
+fn deliver_selection(state: &PanelState, path: &Path) -> Result<(), String> {
+    let path = validate_selection(state, path)?;
+    state.deliver_local_file(&path)
+}
+
 fn validate_selection(state: &PanelState, path: &Path) -> Result<PathBuf, String> {
     let destination = match state.mode {
         Mode::Open => fs::canonicalize(path).map_err(|e| e.to_string())?,
@@ -198,6 +202,39 @@ fn validate_selection(state: &PanelState, path: &Path) -> Result<PathBuf, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_delivers_validated_files_to_resource_handlers() {
+        let root = super::super::tests::temporary_directory("preview-delivery");
+        let file = root.join("notes.txt");
+        fs::write(&file, "original").unwrap();
+        let save = SavePanel::with_file(
+            SavePanelOptions {
+                root_directory: Some(root.clone()),
+                ..Default::default()
+            },
+            |file| file.replace_contents(b"updated").map_err(|e| e.to_string()),
+        );
+        assert!(deliver_selection(&save.0.state, &file).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"original");
+        deliver_selection(&save.0.state, &file).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"updated");
+        for editable in [false, true] {
+            let open = OpenPanel::with_file(
+                OpenPanelOptions {
+                    root_directory: Some(root.clone()),
+                    ..Default::default()
+                },
+                move |file| {
+                    assert_eq!(file.is_writable(), editable);
+                    assert_eq!(file.read_limited(64).unwrap(), b"updated");
+                    Ok(())
+                },
+            ).allows_editing(editable);
+            deliver_selection(&open.0.state, &file).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn preview_encodes_open_and_save_requests_for_files() {
         let root = super::super::tests::temporary_directory("preview-configuration");
