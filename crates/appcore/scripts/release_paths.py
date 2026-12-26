@@ -98,10 +98,17 @@ def rustc(arguments):
     os.execvpe(command[0], command, os.environ)
 
 
+def audit_roots(prefixes):
+    """A directory match already covers every slash-delimited child path."""
+    return {p for p in prefixes
+            if not any(p[:i] in prefixes for i, ch in enumerate(p) if ch == ord('/'))}
+
+
 def check(stage, policy_file):
     """Scan staged text, ELF, static archives and debug strings; never edit finished binaries."""
     policy = json.loads(policy_file.read_text())
     prefixes = {os.fsencode(source.rstrip('/')) for source, _ in policy['mappings']}
+    prefixes = audit_roots(prefixes)
     patterns = [re.compile(re.escape(prefix) + rb'(?:/|(?=[\x00\r\n\t \"<>]|$))') for prefix in prefixes]
     patterns.append(re.compile(rb'/(?:home|Users)/[^/\x00\r\n\t "<>]+/'))
     patterns.append(re.compile(rb'/opt/hostedtoolcache/'))

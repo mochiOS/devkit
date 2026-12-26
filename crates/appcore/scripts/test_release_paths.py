@@ -16,6 +16,11 @@ spec.loader.exec_module(paths)
 
 
 class AuditTests(unittest.TestCase):
+    def test_audit_roots_only_merge_whole_directories(self):
+        prefixes = {b'/work', b'/work/lib', b'/work/lib/src', b'/work-2/lib', b'/toolchain'}
+        self.assertEqual(paths.audit_roots(prefixes), {b'/work', b'/work-2/lib', b'/toolchain'})
+
+
     def test_binary_chunk_boundary_and_exact_directory_are_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); stage = root/'stage'; stage.mkdir()
