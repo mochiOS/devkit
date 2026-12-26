@@ -9,6 +9,10 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Product switch. An older saved grant cannot override a suspended service.
+/// Bump the category policy versions before resuming to require fresh choices.
+pub const REPORTING_ENABLED: bool = false;
+
 pub const SCHEMA_VERSION: u32 = 2;
 pub const PENDING_RETENTION_SECONDS: u64 = 7 * 24 * 60 * 60;
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
@@ -234,7 +238,7 @@ impl ConsentStore {
         Ok(record)
     }
     pub fn allows(&self, category: DataCategory, policy: &str) -> bool {
-        self.load()
+        REPORTING_ENABLED && self.load()
             .is_ok_and(|record| record.allows(category, policy))
     }
     /// Atomic local replacement; incomplete initial records are not published.
@@ -377,7 +381,8 @@ mod tests {
             );
         }
         assert_eq!(store.load().unwrap(), record);
-        assert!(store.allows(DataCategory::CrashReports, "policy-v1"));
+        assert!(store.load().unwrap().allows(DataCategory::CrashReports, "policy-v1"));
+        assert!(!store.allows(DataCategory::CrashReports, "policy-v1"));
         record.set_permission(DataCategory::CrashReports, false, "policy-v1", 10);
         store.save(&record).unwrap();
         assert!(!store.allows(DataCategory::CrashReports, "policy-v1"));
