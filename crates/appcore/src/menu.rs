@@ -525,6 +525,12 @@ impl<Content: View> View for ApplicationMenuBar<Content> {
                     return EventResult::Consumed;
                 }
             }
+            ViewEvent::PointerFocusRequested { position } if bar.contains(*position) => {
+                // The popup acts on the current responder. Do not blur it or
+                // redirect command lookup to the menu heading on mouse down.
+                context.intercept_pointer_press();
+                return EventResult::Consumed;
+            }
             ViewEvent::PointerMoved { position } if bar.contains(*position) => {
                 return EventResult::Consumed;
             }
@@ -692,6 +698,39 @@ mod tests {
         let measured = ApplicationMenuBar::new(Text::body(""))
             .measure(Constraints::loose(bounds.size), &mut context);
         assert!(measured.height >= theme.layout.compact_control_height);
+    }
+
+    #[test]
+    fn menu_press_preserves_the_editor_for_command_dispatch() {
+        use viewkit::event::EventDispatcher;
+        use viewkit::platform::{ButtonState, PlatformEvent};
+
+        let state = TextEditorInteractionState::new();
+        state.focus();
+        let bar = ApplicationMenuBar::new(TextEditor::with_interaction(state.clone()))
+            .menu(ApplicationMenu::standard_edit_in(Language::English));
+        let theme = Theme::LIGHT;
+        let mut text = TextMeasurer::new();
+        let mut context = EventContext::new(&theme, &theme.typography, &mut text);
+        let bounds = Rect::new(0., 0., 640., 320.);
+        let mut measure = context.measure_context();
+        let height = ApplicationMenuBar::<TextEditor>::bar_height(&measure);
+        let item = bar.menu_bounds(ApplicationMenuBar::<TextEditor>::bar_bounds(bounds, height), &mut measure)[0];
+        let mut node = AccessibilityNode::new(AccessibilityRole::MenuItem, item);
+        node.focusable = true;
+        let mut dispatcher = EventDispatcher::new();
+        dispatcher.set_accessibility_nodes(&[node]);
+        dispatcher.dispatch(&bar, bounds, &PlatformEvent::PointerMoved {
+            x: item.origin.x + 2., y: item.origin.y + 2.,
+        }, &mut context);
+        for edge in [ButtonState::Pressed, ButtonState::Released] {
+            dispatcher.dispatch(&bar, bounds, &PlatformEvent::PointerButton {
+                button: PointerButton::Primary, state: edge,
+            }, &mut context);
+        }
+        assert!(context.take_context_menu_request().is_some());
+        assert!(state.is_focused());
+        assert_eq!(bar.focused_menu.get(), None);
     }
 
     #[test]
