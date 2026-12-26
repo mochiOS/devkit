@@ -1,5 +1,33 @@
 //! Language selection shared by applications. Presentation strings belong in each app.
 
+mod clock;
+pub use clock::{LocalDateTime, TimeZone, civil_date};
+
+/// One bounded read for the status bar and other native clock consumers.
+#[cfg(target_os = "mochios")]
+pub fn system_locale() -> (Language, TimeZone) {
+    use std::io::Read;
+    const LIMIT: u64 = 16 * 1024;
+    let mut config = String::new();
+    if let Ok(file) = std::fs::File::open("/var/config/general/settings.conf")
+        && file.take(LIMIT + 1).read_to_string(&mut config).is_ok()
+        && config.len() as u64 <= LIMIT
+    {
+        return configured_locale(&config);
+    }
+    (Language::Japanese, TimeZone::default())
+}
+
+#[cfg(any(test, target_os = "mochios"))]
+fn configured_locale(config: &str) -> (Language, TimeZone) {
+    let zone = config.lines().rev().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "timezone" && !value.trim().is_empty())
+            .then(|| TimeZone::from_preference(value))
+    });
+    (configured_language(config).unwrap_or(Language::Japanese), zone.unwrap_or_default())
+}
+
 /// The supported system interface languages.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Language {
@@ -23,17 +51,7 @@ impl Language {
     pub fn current() -> Self {
         #[cfg(target_os = "mochios")]
         {
-            use std::io::Read;
-            const MAX_SETTINGS_BYTES: u64 = 16 * 1024;
-            let mut config = String::new();
-            if let Ok(file) = std::fs::File::open("/var/config/general/settings.conf")
-                && file.take(MAX_SETTINGS_BYTES + 1).read_to_string(&mut config).is_ok()
-                && config.len() as u64 <= MAX_SETTINGS_BYTES
-                && let Some(language) = configured_language(&config)
-            {
-                return language;
-            }
-            Self::Japanese
+            system_locale().0
         }
         #[cfg(not(target_os = "mochios"))]
         {
@@ -66,6 +84,13 @@ fn configured_language(config: &str) -> Option<Language> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_locale_uses_last_nonempty_setting() {
+        assert_eq!(configured_locale(""), (Language::Japanese, TimeZone::Tokyo));
+        assert_eq!(configured_locale("language=en\ntimezone=UTC\ntimezone=America/Los_Angeles\n"),
+                   (Language::English, TimeZone::LosAngeles));
+    }
 
     #[test]
     fn understands_settings_values_and_preview_locale_tags() {
