@@ -162,11 +162,44 @@ impl DocumentFile {
             };
         }
         let Resource::File(file) = &mut *resource else { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Delegated document is read-only")); };
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(bytes)?;
-        file.set_len(bytes.len() as u64)?;
-        file.sync_all()
+        replace_direct(file, bytes, |file, data| {
+            file.write_all(data)?;
+            file.sync_all()
+        })
     }
+}
+
+// The path is display-only: it may already point to a different document.
+// Complete and sync growth before overwriting any existing bytes. This covers
+// allocation failures, not atomic replacement of a descriptor on power loss.
+fn replace_direct(
+    file: &mut File,
+    bytes: &[u8],
+    write_and_sync: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let original = file.metadata()?.len();
+    let target = bytes.len() as u64;
+    let prefix = if target > original {
+        file.seek(SeekFrom::Start(original))?;
+        let (prefix, extension) = bytes.split_at(original as usize);
+        if let Err(error) = write_and_sync(file, extension) {
+            file.set_len(original)?;
+            file.sync_all()?;
+            return Err(error);
+        }
+        if prefix.is_empty() {
+            return Ok(());
+        }
+        prefix
+    } else {
+        bytes
+    };
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(prefix)?;
+    if target < original {
+        file.set_len(target)?;
+    }
+    file.sync_all()
 }
 
 fn read_file(file: &mut File, maximum: usize) -> io::Result<Vec<u8>> {
@@ -218,5 +251,30 @@ impl<F: DocumentFormat> DocumentIo<F> {
             snapshot: Rc::new(snapshot),
             apply: Rc::new(apply),
         }
+    }
+}
+
+#[cfg(test)]
+mod direct_save_tests {
+    use super::*;
+
+    #[test]
+    fn failed_growth_preserves_original_before_retry() {
+        let path = std::env::temp_dir().join(format!("appcore-growth-{}", std::process::id()));
+        let mut file = File::create_new(&path).unwrap();
+        file.write_all(b"original").unwrap();
+        let error = replace_direct(&mut file, b"replaced and longer", |file, tail| {
+            file.write_all(&tail[..3])?;
+            Err(io::ErrorKind::StorageFull.into())
+        }).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        drop(file);
+        let document = DocumentFile::open(&path).unwrap();
+        document.replace_contents(b"replaced and longer").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"replaced and longer");
+        document.replace_contents(b"").unwrap();
+        assert!(std::fs::read(&path).unwrap().is_empty());
+        std::fs::remove_file(path).unwrap();
     }
 }
