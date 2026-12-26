@@ -11,7 +11,7 @@ use std::{
 };
 
 enum Resource {
-    File(File),
+    File { file: File, readable: bool },
     Received(OpenedDocument),
     #[cfg(target_os = "mochios")]
     Panel { file: File, target: Option<mochi_user_platform::workspace::FileTarget> },
@@ -47,22 +47,20 @@ impl DocumentFile {
     /// 権限不足、通常ファイル以外、容量不足などをI/Oエラーで返します。
     pub fn create(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .or_else(|_| {
-                OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&path)
-            })?;
-        Self::from_file(path, file, true)
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        match options.read(true).open(&path) {
+            Ok(file) => Self::from_file(path, file, true),
+            Err(_) => {
+                let file = options.read(false).open(&path)?;
+                Self::direct(path, file, true, false)
+            }
+        }
     }
     pub(crate) fn from_file(path: PathBuf, file: File, writable: bool) -> io::Result<Self> {
+        Self::direct(path, file, writable, true)
+    }
+    fn direct(path: PathBuf, file: File, writable: bool, readable: bool) -> io::Result<Self> {
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -71,7 +69,7 @@ impl DocumentFile {
         }
         Ok(Self {
             path,
-            resource: Arc::new(Mutex::new(Resource::File(file))),
+            resource: Arc::new(Mutex::new(Resource::File { file, readable })),
             writable,
         })
     }
@@ -121,7 +119,7 @@ impl DocumentFile {
             .map_err(|_| io::Error::other("Document resource lock failed"))?;
         match &mut *resource {
             Resource::Received(document) => document.read_to_end_limited(maximum),
-            Resource::File(file) => read_file(file, maximum),
+            Resource::File { file, .. } => read_file(file, maximum),
             #[cfg(target_os = "mochios")]
             Resource::Panel { file, .. } => read_file(file, maximum),
         }
@@ -161,8 +159,8 @@ impl DocumentFile {
                 Err(error) => { let _ = target.abort(); Err(error) }
             };
         }
-        let Resource::File(file) = &mut *resource else { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Delegated document is read-only")); };
-        replace_direct(file, bytes, |file, data| {
+        let Resource::File { file, readable } = &mut *resource else { return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Delegated document is read-only")); };
+        replace_direct(file, *readable, bytes, |file, data| {
             file.write_all(data)?;
             file.sync_all()
         })
@@ -188,11 +186,22 @@ fn linked_length(file: &File) -> io::Result<u64> {
 // allocation failures, not atomic replacement of a descriptor on power loss.
 fn replace_direct(
     file: &mut File,
+    readable: bool,
     bytes: &[u8],
-    write_and_sync: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    mut write_and_sync: impl FnMut(&mut File, &[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     let original = linked_length(file)?;
     let target = bytes.len() as u64;
+    // Snapshot only the range we may overwrite, before modifying the file.
+    // An existing write-only grant must never be reopened for reading.
+    let mut saved = Vec::new();
+    if readable && original != 0 && target != 0 {
+        let count = original.min(target) as usize;
+        saved.try_reserve_exact(count).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        saved.resize(count, 0);
+        file.rewind()?;
+        file.read_exact(&mut saved)?;
+    }
     let prefix = if target > original {
         file.seek(SeekFrom::Start(original))?;
         let (prefix, extension) = bytes.split_at(original as usize);
@@ -208,12 +217,31 @@ fn replace_direct(
     } else {
         bytes
     };
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(prefix)?;
-    if target < original {
-        file.set_len(target)?;
+    // Leave the old tail intact until the replacement prefix is durable.
+    // Recovery also uses the original descriptor, even after a rename.
+    let overwrite = file.rewind().and_then(|()| {
+        if !prefix.is_empty() {
+            write_and_sync(file, prefix)?;
+        }
+        if target < original {
+            file.set_len(target)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = overwrite {
+        if target > original {
+            file.set_len(original)?;
+        }
+        if !saved.is_empty() {
+            file.rewind()?;
+            file.write_all(&saved)?;
+        }
+        file.sync_all()?;
+        return Err(error);
     }
-    file.sync_all()?;
+    if target < original {
+        file.sync_all()?;
+    }
     linked_length(file).map(|_| ())
 }
 
@@ -278,7 +306,7 @@ mod direct_save_tests {
     fn unlink_during_sync_cannot_be_reported_as_a_successful_save() {
         let path = std::env::temp_dir().join(format!("appcore-unlink-{}", std::process::id()));
         let mut file = File::create_new(&path).unwrap();
-        let error = replace_direct(&mut file, b"new document", |file, data| {
+        let error = replace_direct(&mut file, true, b"new document", |file, data| {
             file.write_all(data)?;
             std::fs::remove_file(&path)?;
             file.sync_all()
@@ -287,11 +315,67 @@ mod direct_save_tests {
     }
 
     #[test]
+    fn partial_overwrite_restores_original_and_allows_retry() {
+        let path = std::env::temp_dir().join(format!("appcore-overwrite-{}", std::process::id()));
+        let mut file = File::create_new(&path).unwrap();
+        let original = b"original";
+        file.write_all(original).unwrap();
+        for replacement in [b"short".as_slice(), b"replaced", b"replaced and longer"] {
+            let error = replace_direct(&mut file, true, replacement, |file, bytes| {
+                if file.stream_position()? != 0 {
+                    file.write_all(bytes)?;
+                    return file.sync_all();
+                }
+                file.write_all(&bytes[..3])?;
+                Err(io::ErrorKind::StorageFull.into())
+            }).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        drop(file);
+        let document = DocumentFile::open(&path).unwrap();
+        document.replace_contents(b"retry").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"retry");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn write_only_target_needs_no_read_access() {
+        let path = std::env::temp_dir().join(format!("appcore-write-only-{}", std::process::id()));
+        std::fs::write(&path, b"old contents").unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        let document = DocumentFile::direct(path.clone(), file, true, false).unwrap();
+        document.replace_contents(b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert!(document.read_limited(32).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rollback_follows_renamed_descriptor_on_sync_error() {
+        let path = std::env::temp_dir().join(format!("appcore-rename-{}", std::process::id()));
+        let moved = path.with_extension("moved");
+        let mut file = File::create_new(&path).unwrap();
+        file.write_all(b"original").unwrap();
+        let result = replace_direct(&mut file, true, b"short", |file, bytes| {
+            file.write_all(bytes)?;
+            std::fs::rename(&path, &moved)?;
+            std::fs::write(&path, b"other document")?;
+            Err(io::ErrorKind::StorageFull.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(&moved).unwrap(), b"original");
+        assert_eq!(std::fs::read(&path).unwrap(), b"other document");
+        std::fs::remove_file(moved).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn failed_growth_preserves_original_before_retry() {
         let path = std::env::temp_dir().join(format!("appcore-growth-{}", std::process::id()));
         let mut file = File::create_new(&path).unwrap();
         file.write_all(b"original").unwrap();
-        let error = replace_direct(&mut file, b"replaced and longer", |file, tail| {
+        let error = replace_direct(&mut file, true, b"replaced and longer", |file, tail| {
             file.write_all(&tail[..3])?;
             Err(io::ErrorKind::StorageFull.into())
         }).unwrap_err();
