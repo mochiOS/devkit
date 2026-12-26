@@ -1,23 +1,44 @@
 #!/usr/bin/env python3
-"""Export native compiler/editor files through the producer's declared image areas."""
+"""Validate the native producer inputs. MDP exports AppCore from the recipe.
+
+The developer tools package consumes the SDK and binaries directly. Do not
+materialize another system tree alongside the producer archive.
+"""
+import argparse
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
-import shutil
 
-root=Path(os.environ['MDP_CONTEXT']).resolve()
-if 'USER_INSTALL_DEVELOPER_TOOLS=y' not in (root/'.config').read_text().splitlines():
-    raise SystemExit(0)
-kit=Path(__file__).resolve().parent
-out=kit.parent/'out/mdp/native'
-if out.exists():shutil.rmtree(out)
-out.mkdir(parents=True)
-spec=importlib.util.spec_from_file_location('native_staging',kit/'stage-development-tools.py')
-module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
-module.stage_tools(out,root/'out/cache/newlib/sdk',root/'out/cache/llvm/build-target',root/'out/cache/rust/target/x86_64-unknown-mochios/release')
-manifest=out/'manifests';manifest.mkdir()
-shutil.copyfile(out/'system/packages/development-tools/manifest.toml',manifest/'development-tools.toml')
-shutil.rmtree(out/'system/packages')
-vim=root/'out/cache/vim/release/stage/system'
-shutil.copytree(vim,out/'system',dirs_exist_ok=True,symlinks=True)
-shutil.copyfile(kit/'ports/vim/manifest.toml',manifest/'vim.toml')
+KIT = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("native_staging", KIT / "stage-development-tools.py")
+staging = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(staging)
+
+
+def verify_vim(release: Path) -> None:
+    ready = staging.required(release / ".ready").read_text().strip()
+    binary = staging.required(release / "stage/system/bin/vim")
+    with binary.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != ready:
+            raise ValueError("Vim binary does not match the completed build")
+    staging.required(KIT / "ports/vim/manifest.toml")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sdk", required=True, type=Path)
+    args = parser.parse_args()
+    root = Path(os.environ["MDP_CONTEXT"]).resolve()
+    if "USER_INSTALL_DEVELOPER_TOOLS=y" not in (root / ".config").read_text().splitlines():
+        return
+    cache = root / "out/cache"
+    inputs = staging.native_inputs(
+        args.sdk, cache / "llvm/build-target", cache / "rust/target/x86_64-unknown-mochios/release",
+    )
+    verify_vim(cache / "vim/release")
+    print(f"Verified {len(inputs)} native inputs and Vim")
+
+
+if __name__ == "__main__":
+    main()

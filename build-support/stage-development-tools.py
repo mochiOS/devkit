@@ -99,7 +99,7 @@ def package_manifest(prefix: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
-def stage_tools(stage: Path, sdk: Path, llvm: Path, rust_tools: Path) -> None:
+def native_inputs(sdk: Path, llvm: Path, rust_tools: Path) -> dict[Path, Path]:
     manifest = sdk / "manifest.toml"
     metadata = tomllib.loads(manifest.read_text()) if manifest.exists() else {}
     if metadata.get("architecture", "x86_64") != "x86_64":
@@ -122,6 +122,11 @@ def stage_tools(stage: Path, sdk: Path, llvm: Path, rust_tools: Path) -> None:
     }.items():
         inputs[Path("bin") / name] = executable(source)
 
+    return inputs
+
+
+def stage_tools(stage: Path, sdk: Path, llvm: Path, rust_tools: Path) -> None:
+    inputs = native_inputs(sdk, llvm, rust_tools)
     destination = stage / "system/developer"
     package = stage / "system/packages/development-tools"
     aliases = {stage / "system/bin" / name: "../developer/bin/" + name for name in TOOLS}
