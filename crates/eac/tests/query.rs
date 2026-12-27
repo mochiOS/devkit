@@ -102,6 +102,23 @@ fn checks_output_initialization_on_every_success_path() {
 }
 
 #[test]
+fn subject_is_an_opaque_reference() {
+    let compile_subject = |body: &str| query(IDL, &C.replace("*value = request->threshold;", body));
+    let bytes = compile_subject(
+        "const ea_object_ref_t subject = ea_context_subject(ctx); *value = request->threshold;",
+    )
+    .unwrap();
+    assert!(bytes.windows(5).any(|w| w == [0x83, 0x18, 0x34, 1, 0x80]));
+    for body in [
+        "*value = ea_context_subject(ctx);",
+        "*value = ea_context_subject(ctx).id;",
+        "const ea_object_ref_t subject = ea_context_subject(request); *value = 0u;",
+    ] {
+        assert!(compile_subject(body).is_err(), "{body}");
+    }
+}
+
+#[test]
 fn reads_request_key_from_context() {
     let compile_key = |body: &str| query(IDL, &C.replace("*value = request->threshold;", body));
     let bytes = compile_key(

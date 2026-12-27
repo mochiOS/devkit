@@ -111,7 +111,7 @@ pub fn compile_with_imports(
     if !functions.values().any(|f| {
         f.code
             .iter()
-            .any(|op| matches!(op, Instruction::Host(6..=8, _)))
+            .any(|op| matches!(op, Instruction::Host(1 | 6..=8, _)))
             || f.locals
                 .iter()
                 .any(|ty| ty == idl::REQUEST_KEY || ty == idl::OBJECT_REF)

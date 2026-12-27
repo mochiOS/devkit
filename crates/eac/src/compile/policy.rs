@@ -1073,6 +1073,7 @@ impl Compiler<'_, '_> {
         }
         if input.ty == CONTEXT {
             let accessor = match name {
+                "ea_context_subject" => Some((1, idl::OBJECT_REF)),
                 "ea_context_request_key" => Some((6, idl::REQUEST_KEY)),
                 "ea_context_mode" => Some((2, MODE)),
                 "ea_context_before" => Some((3, VIEW)),
