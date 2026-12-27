@@ -312,6 +312,61 @@ fn imported_object_resolves_its_declared_reference_without_a_relation() {
 }
 
 #[test]
+fn imported_memory_and_alias_keep_their_reference_kinds() {
+    let idl = r#"#include <effect.idl>
+module ipm {
+    @ea::resource_record(ea::RESOURCE_MEMORY_BYTES)
+    struct MemoryResource { uint64 extent; };
+    @ea::resource_reference("::ipm::MemoryResource")
+    struct MemoryResourceRef { ea::ResourceRef value; };
+    @ea::resource_alias("::ipm::MemoryResource")
+    struct ResourceAlias {
+        MemoryResourceRef source_ref;
+        MemoryResourceRef target_ref;
+        uint64 source_offset;
+        uint64 target_offset;
+        uint64 length;
+    };
+    interface Rules {
+        @ea::invariant
+        ea::PolicyResult loaded();
+    };
+};"#;
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let body = CONTRACT_C.replace("ea_contract_", "ea_ipm_");
+    let provider = build("::ipm", "1.0.0", idl, &body, &[]).unwrap();
+    let signed = sign(&provider, &key).unwrap();
+    let consumer = r#"#include <effect.idl>
+module audit {
+    interface Rules {
+        @ea::invariant
+        @ea::reads("::ipm::ResourceAlias,::ipm::MemoryResource")
+        ea::PolicyResult inspect();
+    };
+};"#;
+    let check = r#"#include <effect.h>
+ea_policy_result_t ea_audit_Rules_inspect_invariant(const ea_state_t *state)
+{
+    ea_ipm_MemoryResourceRef_t source;
+    ea_ipm_MemoryResourceRef_t target;
+    ea_ipm_ResourceAliasRef_t edge;
+    ea_ipm_ResourceAlias_t span;
+    ea_ipm_MemoryResource_t record;
+    if (ea_ipm_ResourceAlias_ref_at(state, NULL, NULL, 0u, &edge, &source, &target, &span) != Ok)
+        return Error;
+    if (ea_ipm_MemoryResource_read(state, target, &record) != Ok)
+        return Error;
+    return Pass;
+}"#;
+    let result = build("::audit", "1.0.0", consumer, check, &[&signed]).unwrap();
+    let artifact = sign(&result, &key).unwrap();
+    verify_with_imports(&artifact, key.verifying_key().as_bytes(), &[&signed]).unwrap();
+    assert!(build("::audit", "1.0.0", consumer, check, &[]).is_err());
+    let missing = consumer.replace(",::ipm::MemoryResource", "");
+    assert!(build("::audit", "1.0.0", &missing, check, &[&signed]).is_err());
+}
+
+#[test]
 fn imported_relation_resolves_the_declared_endpoint_wrappers() {
     let signed = object_provider();
     let idl = CONSUMER_IDL.replace(

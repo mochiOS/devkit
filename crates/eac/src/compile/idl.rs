@@ -504,7 +504,12 @@ impl Schema {
             }
             let kind = imported_type(&name, imports.descriptor(&name, module)?)?;
             if let Type::Record {
-                protection: Some(Protection::Relation { .. }),
+                protection:
+                    Some(
+                        Protection::Relation { .. }
+                        | Protection::MemoryResource
+                        | Protection::ResourceAlias(_),
+                    ),
                 ..
             } = &kind
             {
@@ -1088,18 +1093,34 @@ fn imported_type(name: &str, descriptor: Array<'_>) -> Result<Type> {
         }
         5 => {
             let [_, target, kind] = descriptor.fields()?;
-            if kind.uint()? == 2 {
-                return Ok(Type::Edge(target.text()?.to_owned()));
+            let target = target.text()?.to_owned();
+            match kind.uint()? {
+                0 => Ok(Type::Reference(target)),
+                1 => Ok(Type::ResourceRef(target)),
+                2 => Ok(Type::Edge(target)),
+                _ => Err(Error::Source(format!("unknown reference kind in {name}"))),
             }
-            if kind.uint()? != 0 {
-                return Err(Error::Source(format!(
-                    "only imported object references are supported in {name}"
-                )));
-            }
-            Ok(Type::Reference(target.text()?.to_owned()))
         }
-        3 | 6 | 7 => {
-            let (fields, protection) = if tag == 3 {
+        8 => {
+            let [_, fields, kind] = descriptor.fields()?;
+            let [field] = fields.array()?.fields()?;
+            let [label, ty] = field.array()?.fields()?;
+            if kind.uint()? != 0 || label.text()? != "extent" || ty.text()? != U64 {
+                return Err(Error::Source(format!("invalid memory resource {name}")));
+            }
+            Ok(Type::Record {
+                fields: vec![("extent".into(), U64.into())],
+                protection: Some(Protection::MemoryResource),
+            })
+        }
+        3 | 6 | 7 | 9 => {
+            let (fields, protection) = if tag == 9 {
+                let [_, fields, target] = descriptor.fields()?;
+                (
+                    fields,
+                    Some(Protection::ResourceAlias(target.text()?.to_owned())),
+                )
+            } else if tag == 3 {
                 let [_, fields] = descriptor.fields()?;
                 (fields, None)
             } else if tag == 7 {
