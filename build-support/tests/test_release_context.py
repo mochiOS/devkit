@@ -35,6 +35,20 @@ class ReleaseContext(unittest.TestCase):
             self.assertIn('MOCHIOS_VERSION=$(MOCHIOS_VERSION)', context['MOCHIOS_CARGO'])
             self.assertIn('MOCHIOS_BUILD_NUMBER=$(MOCHIOS_BUILD_NUMBER)', context['MOCHIOS_CARGO'])
 
+    def test_isolated_test_web_pki_needs_development_signatures(self):
+        version = 'release="27"\nbuild=1'
+        config = self.version.parent / '.config'
+        normal = self.generate(version)
+        self.assertEqual(normal['SERVICE_FEATURES'], '')
+        self.assertEqual(normal['APPSTORE_ENV'], 'env -u APPSTORE_API_BASE_URL')
+        config.write_text('DEVELOPMENT_TEST_WEB_PKI=y\n')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.generate(version)
+        config.write_text('DEVELOPMENT_TEST_WEB_PKI=y\nDEVELOPMENT_SYSTEM_SIGNATURES=y\n')
+        test = self.generate(version)
+        self.assertEqual(test['SERVICE_FEATURES'], '--features network/test-web-pki')
+        self.assertIn('https://tls.test.mochios:', test['APPSTORE_ENV'])
+
     def test_missing_or_invalid_release_never_publishes_a_context(self):
         for content in ['build=1', 'release="27.0.0"', 'release="27.0.0"\nbuild=-1',
                         'release="27.0.0"\nbuild=true', 'release="27.0.0 extra"\nbuild=1']:
