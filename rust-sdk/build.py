@@ -51,7 +51,7 @@ def resource(source, name):
     raise ValueError('Missing or external resource: ' + name)
 
 
-def stage(source, binary, output, licenses=None, *, bundle_name=None, architecture=None):
+def stage(source, binary, output, licenses=None, *, architecture=None):
     """Preserve capabilities/associations and bind actual files without claiming built-in trust."""
     with binary.open('rb') as stream:
         header = stream.read(64)
@@ -63,8 +63,9 @@ def stage(source, binary, output, licenses=None, *, bundle_name=None, architectu
         raise ValueError('Expected a native ' + str(architecture) + ' ELF executable')
     package['architecture'] = architecture
     package.pop('provenance', None)
-    name = bundle_name or (package['name'] + '.app')
-    if not re.fullmatch('[A-Za-z][A-Za-z0-9._-]*\\.app', name) or app['entry'] != 'entry.elf' or len(manifest.get('binary', [])) != 1:
+    # System image assembly owns built-in aliases. MPKG installs $/ under package.name.
+    name = package['name'] + '.app'
+    if not re.fullmatch('[A-Za-z][A-Za-z0-9. _-]*\\.app', name) or app['entry'] != 'entry.elf' or len(manifest.get('binary', [])) != 1:
         raise ValueError('Expected a single-entry native application')
     if output.exists():
         raise ValueError('Use a fresh package stage')

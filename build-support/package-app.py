@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
-import tomllib
 import os
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -21,13 +20,11 @@ spec.loader.exec_module(module)
 output = args.source / 'out/mdp/application'
 if output.exists():
     shutil.rmtree(output)
-original = tomllib.loads((args.source / 'manifest.toml').read_text())
-bundle_name = Path(original['binary'][0]['path']).parent.name
 bindings=json.loads(Path(os.environ['MDP_VARIABLES']).read_text())
 for name in json.loads(os.environ.get('MDP_VARIABLE_OVERLAYS','[]')):
     if Path(name).is_file():bindings.update(json.loads(Path(name).read_text()))
 licenses=Path(bindings['FONT_ASSETS'])/'licenses'
-manifest = module.stage(args.source, args.binary, output, licenses, bundle_name=bundle_name)
+module.stage(args.source, args.binary, output, licenses)
 subprocess.run([str(args.mpack), 'create', '--manifest', str(output / 'manifest.toml'),
                 '--payload', str(output / 'payload'), '--output', str(output / 'application.mpkg')], check=True)
 # The MPKG is authoritative; do not retain another full copy of its ELF payload.

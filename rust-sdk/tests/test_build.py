@@ -33,6 +33,17 @@ class PackageStage(unittest.TestCase):
         self.binary = self.root / 'program.elf'
         self.binary.write_bytes(header)
 
+    def test_install_binding_uses_package_name_even_with_system_alias(self):
+        path = self.source / 'manifest.toml'
+        manifest = tomllib.loads(path.read_text())
+        manifest['package']['name'] = 'Text Editor'
+        path.write_text(build.dumps(manifest))
+        staged = build.stage(self.source, self.binary, self.root / 'stage')
+        binary = staged['binary'][0]
+        entry = next(f for f in staged['file'] if f['id'] == binary['file'])
+        self.assertEqual(entry['path'], '$/entry.elf')
+        self.assertEqual(binary['path'], '/applications/Text Editor.app/entry.elf')
+
     def test_nested_metadata_and_capabilities_survive_without_builtin_trust(self):
         result = build.stage(self.source, self.binary, self.root / 'stage')
         parsed = tomllib.loads((self.root / 'stage/manifest.toml').read_text())
