@@ -1110,6 +1110,25 @@ impl Compiler<'_, '_> {
                 return Expr::new(result, Node::Host(opcode, Box::new(input)));
             }
         }
+        // C の構造体比較を型ごとの関数で受け、同じ型の二つの参照だけを EQ に渡す。
+        if let Some(prefix) = name.strip_suffix("_equal") {
+            let valid = match &self.schema.types[&input.ty] {
+                Type::Reference(_) | Type::ResourceRef(_) | Type::Edge(_) => {
+                    prefix == idl::c_prefix(&input.ty)
+                }
+                _ => input.ty == idl::OBJECT_REF && prefix == "ea_object_ref",
+            };
+            self.tokens.expect(",")?;
+            let other = self.expression(1, level)?;
+            self.tokens.expect(")")?;
+            if !valid || input.ty != other.ty {
+                return Err(self.tokens.error("expected references of the same type"));
+            }
+            return Expr::new(
+                BOOL,
+                Node::Binary(0x20, false, Box::new(input), Box::new(other)),
+            );
+        }
         let (prefix, opcode) = [
             ("_ref_check", 7),
             ("_ref_erase", 8),

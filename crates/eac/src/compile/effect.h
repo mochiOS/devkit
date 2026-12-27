@@ -58,6 +58,11 @@ typedef struct {
     ea_object_ref_t recipient;
 } ea_request_options_t;
 
+static inline bool ea_object_ref_equal(ea_object_ref_t a, ea_object_ref_t b)
+{
+    return a.id == b.id && a.generation == b.generation;
+}
+
 ea_object_ref_t ea_context_subject(const ea_context_t *);
 ea_request_mode_t ea_context_mode(const ea_context_t *);
 ea_request_key_t ea_context_request_key(const ea_context_t *);

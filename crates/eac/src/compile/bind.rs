@@ -150,6 +150,14 @@ fn declare_type<'a>(
         }
         Type::Integer { .. } | Type::Bool | Type::CoreRef(_) | Type::Handle(_) => {}
     }
+    if matches!(
+        kind,
+        Type::Reference(_) | Type::ResourceRef(_) | Type::Edge(_)
+    ) {
+        let prefix = c_prefix(name);
+        writeln!(out, "static inline bool {prefix}_equal({ty} a, {ty} b)").unwrap();
+        out.push_str("{\n    return a.value.id == b.value.id && a.value.generation == b.value.generation;\n}\n");
+    }
     out.push_str("#endif\n\n");
 }
 

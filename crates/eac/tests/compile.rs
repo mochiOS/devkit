@@ -64,12 +64,23 @@ fn checks_erased_object_references_against_declared_views() {
         const ea_object_ref_t identity = ea_example_Record_ref_erase(ref);
         ea_example_RecordRef_t checked;
         if (ea_example_Record_ref_check(state, identity, &checked) != Ok) return Error;
+        if (!ea_example_RecordRef_equal(ref, checked)) return Error;
+        if (!ea_object_ref_equal(identity, ea_example_Record_ref_erase(checked))) return Error;
         bool seen = false;
         if (ea_example_Record_exists(state, checked, &seen) != Ok) return Error;
         if (count > 9u)",
     );
     artifact(&idl, OPERATIONS, &c).unwrap();
     for invalid in [
+        c.replace(
+            "RecordRef_equal(ref, checked)",
+            "RecordRef_equal(ref, identity)",
+        ),
+        c.replace("ea_example_RecordRef_equal", "ea_object_ref_equal"),
+        c.replace(
+            "ea_object_ref_equal(identity,",
+            "ea_object_ref_equal(checked,",
+        ),
         c.replace("erase(ref)", "erase(count)"),
         c.replace("state, identity,", "state, ref,"),
         c.replace("state, identity,", "state, 1u,"),
