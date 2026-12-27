@@ -218,6 +218,7 @@ fn encode_module(
                     None => (2, 3),
                     Some(Protection::Object { .. }) => (4, 6),
                     Some(Protection::Relation { .. }) => (6, 7),
+                    Some(Protection::MemoryResource) => (3, 8),
                 };
                 out.array(size);
                 out.uint(tag);
@@ -245,6 +246,7 @@ fn encode_module(
                             out.uint(u64::from(field.revoke_owner));
                         }
                     }
+                    Some(Protection::MemoryResource) => out.uint(0),
                     Some(Protection::Relation {
                         endpoints,
                         strong,
@@ -263,11 +265,15 @@ fn encode_module(
                 out.text(element);
                 out.uint(*length);
             }
-            Type::Reference(target) | Type::Edge(target) => {
+            Type::Reference(target) | Type::ResourceRef(target) | Type::Edge(target) => {
                 out.array(3);
                 out.uint(5);
                 out.text(target);
-                out.uint(if matches!(kind, Type::Edge(_)) { 2 } else { 0 });
+                out.uint(match kind {
+                    Type::Edge(_) => 2,
+                    Type::ResourceRef(_) => 1,
+                    _ => 0,
+                });
             }
             Type::CoreRef(tag) => {
                 out.array(1);
@@ -330,8 +336,12 @@ fn encode_module(
                     out.uint(0x34);
                     out.uint(*id);
                     if let Some(kind) = kind {
-                        out.array(1);
-                        out.uint(types[kind.as_str()]);
+                        // 現在の実資源提供元はメモリのみ。両辺の型を明示する。
+                        let count = if *id == 16 { 2 } else { 1 };
+                        out.array(count);
+                        for _ in 0..count {
+                            out.uint(types[kind.as_str()]);
+                        }
                     } else {
                         out.array(0);
                     }

@@ -117,6 +117,81 @@ fn authority_check_keeps_the_static_target_type() {
     }
 }
 
+#[test]
+fn memory_resources_are_read_only_and_distinct_from_objects() {
+    let idl = r#"#include <effect.idl>
+module ipm {
+    @ea::object_type @ea::lifecycle(ea::EXPLICIT)
+    struct MemoryRegion { uint64 state; };
+    @ea::resource_record(ea::RESOURCE_MEMORY_BYTES)
+    struct MemoryResource { uint64 extent; };
+    @ea::resource_reference("::ipm::MemoryResource")
+    struct MemoryResourceRef { ea::ResourceRef value; };
+    interface Rules {
+        @ea::resource_constraint("::ipm::MemoryRegion")
+        @ea::reads("::ipm::MemoryResource")
+        ea::PolicyResult mapping();
+    };
+};"#;
+    let c = r#"#include <effect.h>
+ea_policy_result_t ea_ipm_Rules_mapping_constraint(const ea_context_t *ctx)
+{
+    ea_ipm_MemoryResourceRef_t ref;
+    bool overlap = false;
+    if (ea_ipm_MemoryResource_ref_at(ea_context_before(ctx), 0u, &ref) != Ok)
+        return Error;
+    if (ea_ipm_MemoryResource_overlap(ea_context_after(ctx), ref, 0u, 2u, ref, 1u, 1u, &overlap) != Ok)
+        return Error;
+    if (overlap)
+        return Pass;
+    return Reject;
+}"#;
+    let build = |schema: &str, policy: &str| {
+        compile(
+            "::ipm",
+            "1.0.0",
+            &[source("test.idl", schema)],
+            &[source("test.c", policy)],
+        )
+    };
+    build(idl, c).unwrap();
+    let sources = [source("test.idl", idl)];
+    let header = eac::bind_c(None, &sources, &[]).unwrap();
+    assert!(header.contains("ea_resource_ref_t value; } ea_ipm_MemoryResourceRef_t"));
+    assert!(header.contains("ea_ipm_MemoryResource_overlap("));
+    assert!(!header.contains("ea_ipm_MemoryResource_create("));
+    assert!(!header.contains("ea_ipm_MemoryResource_ref_erase("));
+    let rust = eac::bind_rust(None, &sources, &[]).unwrap();
+    assert!(!rust.contains("MemoryResourceRef_t { pub value: ObjectRef"));
+
+    for invalid in [
+        idl.replace("ea::ResourceRef", "ea::ObjectRef"),
+        idl.replace("RESOURCE_MEMORY_BYTES", "RESOURCE_STORAGE_BLOCKS"),
+        idl.replace("@ea::reads", "@ea::writes"),
+        idl.replace("uint64 extent", "uint64 base"),
+        idl.replace(
+            "reads(\"::ipm::MemoryResource",
+            "reads(\"::ipm::MemoryRegion",
+        ),
+    ] {
+        assert!(build(&invalid, c).is_err());
+    }
+    for invalid in [
+        c.replace("ref, 1u", "0u, 1u"),
+        c.replace("&overlap", "&ref"),
+        c.replace(
+            "bool overlap",
+            "ea_ipm_MemoryResource_t fake = {1u}; bool overlap",
+        ),
+        c.replace(
+            "bool overlap",
+            "ea_ipm_MemoryResource_ref_erase(ref); bool overlap",
+        ),
+    ] {
+        assert!(build(idl, &invalid).is_err());
+    }
+}
+
 fn run(directory: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_eac"))
         .current_dir(directory)

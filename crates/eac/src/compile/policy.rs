@@ -380,7 +380,11 @@ fn default_output(
         Type::Integer { .. } => Literal::Unsigned(0),
         Type::Bool => Literal::Bool(false),
         Type::Enum(entries) => Literal::Unsigned(entries[0].1.into()),
-        Type::Reference(_) | Type::Edge(_) | Type::CoreRef(_) | Type::Handle(_) => {
+        Type::Reference(_)
+        | Type::ResourceRef(_)
+        | Type::Edge(_)
+        | Type::CoreRef(_)
+        | Type::Handle(_) => {
             return Err(Error::Source(format!(
                 "unsupported Query output type {kind}"
             )));
@@ -817,9 +821,12 @@ impl Compiler<'_, '_> {
                 && matches!(
                     self.schema.types[&kind],
                     Type::Reference(_)
+                        | Type::ResourceRef(_)
                         | Type::Edge(_)
                         | Type::Record {
-                            protection: Some(idl::Protection::Relation { .. }),
+                            protection: Some(
+                                idl::Protection::Relation { .. } | idl::Protection::MemoryResource
+                            ),
                             ..
                         }
                 )
@@ -891,6 +898,17 @@ impl Compiler<'_, '_> {
         if !self.tokens.eat("{") {
             let value = self.expression(1, 0)?;
             return self.convert(value, kind);
+        }
+        if matches!(
+            self.schema.types[kind],
+            Type::Record {
+                protection: Some(idl::Protection::MemoryResource),
+                ..
+            }
+        ) {
+            return Err(self
+                .tokens
+                .error("resource records must come from the registered provider"));
         }
         let Type::Record { fields, .. } = &self.schema.types[kind] else {
             return Err(self
@@ -1095,6 +1113,7 @@ impl Compiler<'_, '_> {
             ("_ref_at", 11),
             ("_exists", 12),
             ("_read", 13),
+            ("_overlap", 16),
             ("_create", 20),
             ("_update", 21),
             ("_destroy", 22),
@@ -1130,6 +1149,24 @@ impl Compiler<'_, '_> {
                 23 | 24 => self.relation_change(kind, endpoints, opcode, input, level),
                 _ => Err(self.tokens.error("invalid relation operation")),
             };
+        }
+        let resource = matches!(
+            &self.schema.types[kind],
+            Type::Record {
+                protection: Some(idl::Protection::MemoryResource),
+                ..
+            }
+        );
+        if resource && !matches!(opcode, 10 | 11 | 13 | 16) {
+            return Err(self
+                .tokens
+                .error("invalid operation on a read-only resource"));
+        }
+        if opcode == 16 {
+            if !resource {
+                return Err(self.tokens.error("overlap requires a resource type"));
+            }
+            return self.resource_overlap(kind, input, level);
         }
         if opcode == 8 {
             if input.ty != self.schema.reference_to(kind)? {
@@ -1309,6 +1346,51 @@ impl Compiler<'_, '_> {
         )
     }
 
+    fn resource_overlap(&mut self, kind: &str, view: Expr, level: usize) -> Result<Expr> {
+        if view.ty != VIEW || !self.entry.reads.contains(kind) {
+            return Err(self
+                .tokens
+                .error("overlap requires a View and a declared resource read"));
+        }
+
+        let mut arguments = vec![view];
+        for _ in 0..2 {
+            self.tokens.expect(",")?;
+            let reference = self.expression(1, level)?;
+            if !matches!(&self.schema.types[&reference.ty], Type::ResourceRef(target) if target == kind)
+            {
+                return Err(self
+                    .tokens
+                    .error("overlap requires a matching resource reference"));
+            }
+            arguments.push(reference);
+            for _ in 0..2 {
+                self.tokens.expect(",")?;
+                let value = self.expression(1, level)?;
+                arguments.push(self.convert(value, U64)?);
+            }
+        }
+        if arguments.iter().any(|arg| arg.has_side_effect) {
+            return Err(self
+                .tokens
+                .error("overlap arguments cannot contain side effects"));
+        }
+
+        self.tokens.expect(",")?;
+        self.tokens.expect("&")?;
+        let name = self.tokens.identifier()?;
+        let out = self
+            .binding(name)
+            .filter(|out| out.ty == BOOL && !out.read_only && !out.pointer)
+            .ok_or_else(|| self.tokens.error("overlap requires a mutable bool output"))?;
+        let slot = out.slot;
+        self.tokens.expect(")")?;
+        Expr::new(
+            STATUS,
+            Node::TypedHost(16, kind.into(), arguments, vec![slot]),
+        )
+    }
+
     fn object_read(&mut self, kind: &str, opcode: u8, view: Expr, level: usize) -> Result<Expr> {
         if view.ty != VIEW || !self.entry.reads.contains(kind) {
             return Err(self
@@ -1328,7 +1410,7 @@ impl Compiler<'_, '_> {
                         .error("reference check requires an object identity"));
                 }
                 arg
-            } else if matches!(&self.schema.types[&arg.ty], Type::Reference(object) if object == kind)
+            } else if matches!(&self.schema.types[&arg.ty], Type::Reference(object) | Type::ResourceRef(object) if object == kind)
             {
                 arg
             } else {
@@ -1347,7 +1429,7 @@ impl Compiler<'_, '_> {
         let output_type = match opcode {
             10 => out.ty == U64,
             7 | 11 => {
-                matches!(&self.schema.types[&out.ty], Type::Reference(object) if object == kind)
+                matches!(&self.schema.types[&out.ty], Type::Reference(object) | Type::ResourceRef(object) if object == kind)
             }
             12 => out.ty == BOOL,
             13 => out.ty == kind,
@@ -1556,7 +1638,11 @@ impl Compiler<'_, '_> {
             self.schema.types.iter().find_map(|(kind, descriptor)| {
                 (matches!(
                     descriptor,
-                    Type::Enum(_) | Type::Record { .. } | Type::Reference(_) | Type::Edge(_)
+                    Type::Enum(_)
+                        | Type::Record { .. }
+                        | Type::Reference(_)
+                        | Type::ResourceRef(_)
+                        | Type::Edge(_)
                 ) && !kind.starts_with("::ea::")
                     && format!("{}_t", idl::c_prefix(kind)) == name)
                     .then(|| kind.clone())

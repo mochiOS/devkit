@@ -28,6 +28,7 @@ pub(super) struct ReferenceField {
 
 #[derive(Clone, Debug)]
 pub(super) enum Protection {
+    MemoryResource,
     Object {
         lifecycle: u8,
         references: BTreeMap<usize, ReferenceField>,
@@ -56,6 +57,7 @@ pub(super) enum Type {
         length: usize,
     },
     Reference(String),
+    ResourceRef(String),
     Edge(String),
     Handle(u8),
     CoreRef(u8),
@@ -564,6 +566,7 @@ impl Schema {
                 Type::Array {
                     element: target, ..
                 }
+                | Type::ResourceRef(target)
                 | Type::Edge(target)
                 | Type::Reference(target) => *target = resolve(&names, name, target)?,
                 _ => {}
@@ -571,6 +574,17 @@ impl Schema {
         }
         let mut sizes = BTreeMap::new();
         for (name, kind) in &self.types {
+            if let Type::ResourceRef(target) = kind
+                && (!matches!(
+                    self.types.get(target),
+                    Some(Type::Record {
+                        protection: Some(Protection::MemoryResource),
+                        ..
+                    })
+                ) || name != &format!("{target}Ref"))
+            {
+                return Err(Error::Source(format!("invalid resource reference {name}")));
+            }
             if let Type::Edge(target) = kind
                 && (!matches!(
                     self.types.get(target),
@@ -609,6 +623,17 @@ impl Schema {
         }
         let access = |list: &BTreeSet<String>, writes: bool| -> Result<()> {
             for name in list {
+                if writes
+                    && matches!(
+                        self.types.get(name),
+                        Some(Type::Record {
+                            protection: Some(Protection::MemoryResource),
+                            ..
+                        })
+                    )
+                {
+                    return Err(Error::Source(format!("resource {name} is read-only")));
+                }
                 if !matches!(
                     self.types.get(name),
                     Some(Type::Record {
@@ -732,14 +757,15 @@ impl Schema {
             Type::Integer { bits, .. } => (usize::from(*bits) / 8 + 1, 1, false),
             Type::Bool => (1, 1, false),
             Type::Enum(_) => (5, 1, false),
-            Type::Reference(_) | Type::Edge(_) => (19, 2, true),
+            Type::Reference(_) | Type::ResourceRef(_) | Type::Edge(_) => (19, 2, true),
             Type::Array { element, length } => {
                 if matches!(
                     self.types[element],
-                    Type::Record {
-                        protection: Some(_),
-                        ..
-                    }
+                    Type::ResourceRef(_)
+                        | Type::Record {
+                            protection: Some(_),
+                            ..
+                        }
                 ) {
                     return Err(Error::Source(format!("protected array element {element}")));
                 }
@@ -756,10 +782,11 @@ impl Schema {
                 for (index, (_, kind)) in fields.iter().enumerate() {
                     if matches!(
                         self.types[kind],
-                        Type::Record {
-                            protection: Some(_),
-                            ..
-                        }
+                        Type::ResourceRef(_)
+                            | Type::Record {
+                                protection: Some(_),
+                                ..
+                            }
                     ) {
                         return Err(Error::Source(format!(
                             "protected object {kind} cannot be embedded by value"
@@ -899,6 +926,7 @@ impl Type {
             Self::Array {
                 element: target, ..
             }
+            | Self::ResourceRef(target)
             | Self::Edge(target)
             | Self::Reference(target) => (&[][..], Some(target)),
             _ => (&[][..], None),
@@ -928,11 +956,19 @@ fn structure(
         return Err(tokens.error("reference_field requires a protected object"));
     }
     if let [(annotation, args)] = attrs.as_slice()
-        && annotation == "reference"
+        && matches!(annotation.as_str(), "reference" | "resource_reference")
     {
         let target = arg(tokens, args, "target", Kind::String)?;
         if !valid_qualified(target) {
             return Err(tokens.error("reference target must be fully qualified"));
+        }
+        if annotation == "resource_reference" {
+            if !matches!(fields.as_slice(), [(name, kind)] if name == "value" && core_spelling(kind, "ResourceRef"))
+            {
+                return Err(tokens
+                    .error("typed resource reference requires one ea::ResourceRef value field"));
+            }
+            return Ok(Type::ResourceRef(target.into()));
         }
         if !matches!(fields.as_slice(), [(name, kind)] if name == "value" && core_spelling(kind, "ObjectRef"))
         {
@@ -940,7 +976,17 @@ fn structure(
         }
         return Ok(Type::Reference(target.into()));
     }
-    let protection = if attrs.iter().any(|(name, _)| name == "relation") {
+    let protection = if let [(annotation, args)] = attrs.as_slice()
+        && annotation == "resource_record"
+    {
+        let kind = arg(tokens, args, "kind", Kind::Name)?;
+        if !core_spelling(kind, "RESOURCE_MEMORY_BYTES")
+            || !matches!(fields.as_slice(), [(name, ty)] if name == "extent" && (ty == "uint64" || ty == U64))
+        {
+            return Err(tokens.error("memory resource requires one uint64 extent field"));
+        }
+        Some(Protection::MemoryResource)
+    } else if attrs.iter().any(|(name, _)| name == "relation") {
         Some(relation(tokens, attrs)?)
     } else {
         lifecycle(tokens, attrs)?.map(|lifecycle| Protection::Object {
@@ -1106,7 +1152,11 @@ pub(super) fn c_type(schema: &Schema, name: &str) -> String {
             MODE => "ea_request_mode_t".into(),
             _ => format!("{}_t", c_prefix(name)),
         },
-        Type::Array { .. } | Type::Record { .. } | Type::Reference(_) | Type::Edge(_) => {
+        Type::Array { .. }
+        | Type::Record { .. }
+        | Type::Reference(_)
+        | Type::ResourceRef(_)
+        | Type::Edge(_) => {
             format!("{}_t", c_prefix(name))
         }
         Type::CoreRef(_) | Type::Handle(_) => unreachable!("handle has no Query output type"),

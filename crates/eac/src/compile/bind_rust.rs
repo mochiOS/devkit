@@ -41,6 +41,10 @@ pub fn bind_rust(
                 }
                 out.push_str("            _ => None,\n        }\n    }\n}\n");
             }
+            Type::ResourceRef(_) => {
+                // 実資源参照は評価専用。要求を送信する Value は実装しない。
+                writeln!(out, "\n#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub struct {native} {{ pub id: u64, pub generation: u64 }}").unwrap();
+            }
             Type::Reference(_) | Type::Edge(_) => {
                 writeln!(out, "\n#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub struct {native} {{ pub value: ObjectRef }}\nimpl Value for {native} {{\n    fn encode(&self, wire: &mut Writer<'_>) -> Option<()> {{ self.value.encode(wire) }}\n    fn decode(wire: &mut Reader<'_>) -> Option<Self> {{ Some(Self {{ value: ObjectRef::decode(wire)? }}) }}\n}}").unwrap();
             }
@@ -123,6 +127,7 @@ fn rust_type(schema: &Schema, name: &str) -> String {
         Type::Enum(_)
         | Type::Array { .. }
         | Type::Record { .. }
+        | Type::ResourceRef(_)
         | Type::Reference(_)
         | Type::Edge(_) => {
             format!("{}_t", c_prefix(name))

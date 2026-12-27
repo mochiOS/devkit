@@ -121,6 +121,9 @@ fn declare_type<'a>(
     writeln!(out, "#ifndef {guard}\n#define {guard}").unwrap();
     match kind {
         Type::Edge(_) => writeln!(out, "typedef struct {{ ea_edge_ref_t value; }} {ty};").unwrap(),
+        Type::ResourceRef(_) => {
+            writeln!(out, "typedef struct {{ ea_resource_ref_t value; }} {ty};").unwrap()
+        }
         Type::Reference(_) => {
             writeln!(out, "typedef struct {{ ea_object_ref_t value; }} {ty};").unwrap()
         }
@@ -181,7 +184,9 @@ fn declare_object_calls(out: &mut String, schema: &Schema) -> Result<()> {
         if !matches!(
             ty,
             Type::Record {
-                protection: Some(super::idl::Protection::Object { .. }),
+                protection: Some(
+                    super::idl::Protection::Object { .. } | super::idl::Protection::MemoryResource
+                ),
                 ..
             }
         ) {
@@ -195,7 +200,7 @@ fn declare_object_calls(out: &mut String, schema: &Schema) -> Result<()> {
         )
         .unwrap();
         let mut wrappers = schema.types.iter().filter_map(|(reference, kind)| {
-            matches!(kind, Type::Reference(target) if target == name).then_some(reference)
+            matches!(kind, Type::Reference(target) | Type::ResourceRef(target) if target == name).then_some(reference)
         });
         let Some(reference) = wrappers.next() else {
             continue;
@@ -205,12 +210,22 @@ fn declare_object_calls(out: &mut String, schema: &Schema) -> Result<()> {
                 "C object bindings require an unambiguous reference wrapper for {name}"
             )));
         }
+        let resource = matches!(schema.types[reference], Type::ResourceRef(_));
         let reference = c_type(schema, reference);
         writeln!(
             out,
             "ea_api_status_t {prefix}_ref_at(const ea_state_t *, uint64_t, {reference} *);"
         )
         .unwrap();
+        if resource {
+            writeln!(
+                out,
+                "ea_api_status_t {prefix}_read(const ea_state_t *, {reference}, {ty} *);"
+            )
+            .unwrap();
+            writeln!(out, "ea_api_status_t {prefix}_overlap(const ea_state_t *, {reference}, uint64_t, uint64_t, {reference}, uint64_t, uint64_t, bool *);").unwrap();
+            continue;
+        }
         writeln!(
             out,
             "ea_api_status_t {prefix}_exists(const ea_state_t *, {reference}, bool *);"
@@ -360,7 +375,7 @@ fn emit_encode(out: &mut String, ty: &Type, direction: Direction) {
             }
             out.push_str(";\n");
         }
-        Type::CoreRef(_) | Type::Handle(_) => unreachable!("handle in wire type"),
+        Type::ResourceRef(_) | Type::CoreRef(_) | Type::Handle(_) => unreachable!("handle in wire type"),
     }
 }
 
@@ -439,7 +454,7 @@ fn emit_decode(out: &mut String, ty: &Type, direction: Direction) {
             }
             out.push_str(";\n");
         }
-        Type::CoreRef(_) | Type::Handle(_) => unreachable!("handle in wire type"),
+        Type::ResourceRef(_) | Type::CoreRef(_) | Type::Handle(_) => unreachable!("handle in wire type"),
     }
 }
 
