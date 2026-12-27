@@ -1085,6 +1085,8 @@ impl Compiler<'_, '_> {
             }
         }
         let (prefix, opcode) = [
+            ("_ref_check", 7),
+            ("_ref_erase", 8),
             ("_count", 10),
             ("_ref_at", 11),
             ("_exists", 12),
@@ -1124,6 +1126,18 @@ impl Compiler<'_, '_> {
                 23 | 24 => self.relation_change(kind, endpoints, opcode, input, level),
                 _ => Err(self.tokens.error("invalid relation operation")),
             };
+        }
+        if opcode == 8 {
+            if input.ty != self.schema.reference_to(kind)? {
+                return Err(self
+                    .tokens
+                    .error("reference erasure requires the declared object type"));
+            }
+            self.tokens.expect(")")?;
+            return Expr::new(
+                idl::OBJECT_REF,
+                Node::TypedHost(opcode, kind.into(), vec![input], vec![]),
+            );
         }
         if opcode >= 23 {
             return Err(self.tokens.error("link and unlink require a relation"));
@@ -1273,6 +1287,13 @@ impl Compiler<'_, '_> {
             let arg = self.expression(1, level)?;
             let arg = if opcode == 11 {
                 self.convert(arg, U64)?
+            } else if opcode == 7 {
+                if arg.ty != idl::OBJECT_REF {
+                    return Err(self
+                        .tokens
+                        .error("reference check requires an object identity"));
+                }
+                arg
             } else if matches!(&self.schema.types[&arg.ty], Type::Reference(object) if object == kind)
             {
                 arg
@@ -1291,7 +1312,9 @@ impl Compiler<'_, '_> {
             .ok_or_else(|| self.tokens.error("unknown out variable"))?;
         let output_type = match opcode {
             10 => out.ty == U64,
-            11 => matches!(&self.schema.types[&out.ty], Type::Reference(object) if object == kind),
+            7 | 11 => {
+                matches!(&self.schema.types[&out.ty], Type::Reference(object) if object == kind)
+            }
             12 => out.ty == BOOL,
             13 => out.ty == kind,
             _ => unreachable!(),
@@ -1490,6 +1513,7 @@ impl Compiler<'_, '_> {
             "bool" => Some(BOOL),
             "ea_policy_result_t" => Some(POLICY),
             "ea_api_status_t" => Some(STATUS),
+            "ea_object_ref_t" => Some(idl::OBJECT_REF),
             "ea_request_key_t" => Some(idl::REQUEST_KEY),
             "ea_request_mode_t" => Some(MODE),
             _ => None,

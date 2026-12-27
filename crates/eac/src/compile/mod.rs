@@ -111,8 +111,10 @@ pub fn compile_with_imports(
     if !functions.values().any(|f| {
         f.code
             .iter()
-            .any(|op| matches!(op, Instruction::Host(6, _)))
-            || f.locals.iter().any(|ty| ty == idl::REQUEST_KEY)
+            .any(|op| matches!(op, Instruction::Host(6..=8, _)))
+            || f.locals
+                .iter()
+                .any(|ty| ty == idl::REQUEST_KEY || ty == idl::OBJECT_REF)
     }) {
         for name in [idl::OBJECT_REF, idl::RESOURCE_REF, idl::REQUEST_KEY] {
             schema.types.remove(name);

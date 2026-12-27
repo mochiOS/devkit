@@ -47,6 +47,40 @@ fn local_references_are_scoped_and_typed() {
     }
 }
 
+#[test]
+fn checks_erased_object_references_against_declared_views() {
+    let idl = IDL.replace(
+        "struct Request {",
+        r#"
+        @ea::reference("::example::Record")
+        struct RecordRef { ea::ObjectRef value; };
+        struct Request {"#,
+    );
+    let c = CONSTRAINTS.replace(
+        "if (count > 9u)",
+        "
+        ea_example_RecordRef_t ref;
+        if (ea_example_Record_ref_at(state, 0u, &ref) != Ok) return Error;
+        const ea_object_ref_t identity = ea_example_Record_ref_erase(ref);
+        ea_example_RecordRef_t checked;
+        if (ea_example_Record_ref_check(state, identity, &checked) != Ok) return Error;
+        bool seen = false;
+        if (ea_example_Record_exists(state, checked, &seen) != Ok) return Error;
+        if (count > 9u)",
+    );
+    artifact(&idl, OPERATIONS, &c).unwrap();
+    for invalid in [
+        c.replace("erase(ref)", "erase(count)"),
+        c.replace("state, identity,", "state, ref,"),
+        c.replace("state, identity,", "state, 1u,"),
+        c.replace("identity, &checked", "identity, &count"),
+        c.replace("ea_example_Record_ref_erase(ref)", "1u"),
+        c.replace("state, checked,", "state, identity,"),
+    ] {
+        assert!(artifact(&idl, OPERATIONS, &invalid).is_err());
+    }
+}
+
 fn run(directory: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_eac"))
         .current_dir(directory)
