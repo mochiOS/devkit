@@ -219,6 +219,7 @@ fn encode_module(
                     Some(Protection::Object { .. }) => (4, 6),
                     Some(Protection::Relation { .. }) => (6, 7),
                     Some(Protection::MemoryResource) => (3, 8),
+                    Some(Protection::ResourceAlias(_)) => (3, 9),
                 };
                 out.array(size);
                 out.uint(tag);
@@ -247,6 +248,7 @@ fn encode_module(
                         }
                     }
                     Some(Protection::MemoryResource) => out.uint(0),
+                    Some(Protection::ResourceAlias(target)) => out.text(target),
                     Some(Protection::Relation {
                         endpoints,
                         strong,

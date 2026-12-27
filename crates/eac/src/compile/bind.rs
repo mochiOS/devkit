@@ -3,7 +3,7 @@ use std::fmt::Write;
 
 use crate::{Error, Result, linkage::Imports};
 
-use super::idl::{Operation, Role, Schema, Type, c_prefix, c_type};
+use super::idl::{Operation, Protection, Role, Schema, Type, c_prefix, c_type};
 use super::syntax::{Tokens, valid_qualified};
 use super::{Source, read_schema};
 
@@ -155,18 +155,29 @@ fn declare_type<'a>(
 
 fn declare_object_calls(out: &mut String, schema: &Schema) -> Result<()> {
     for (name, ty) in &schema.types {
-        if let Type::Record {
-            protection: Some(super::idl::Protection::Relation { endpoints, .. }),
+        let Type::Record {
+            protection: Some(protection),
             ..
         } = ty
-        {
+        else {
+            continue;
+        };
+        let endpoints = match protection {
+            Protection::Relation { endpoints, .. } => Some([&endpoints[0], &endpoints[1]]),
+            Protection::ResourceAlias(target) => Some([target, target]),
+            _ => None,
+        };
+        if let Some([from, to]) = endpoints {
             let prefix = c_prefix(name);
-            let source = c_type(schema, schema.reference_to(&endpoints[0])?);
-            let target = c_type(schema, schema.reference_to(&endpoints[1])?);
+            let source = c_type(schema, schema.reference_to(from)?);
+            let target = c_type(schema, schema.reference_to(to)?);
             let attrs = c_type(schema, name);
             let edge = c_type(schema, &format!("{name}Ref"));
             writeln!(out, "ea_api_status_t {prefix}_count(const ea_state_t *, const {source} *, const {target} *, uint64_t *);").unwrap();
             writeln!(out, "ea_api_status_t {prefix}_ref_at(const ea_state_t *, const {source} *, const {target} *, uint64_t, {edge} *, {source} *, {target} *, {attrs} *);").unwrap();
+            if matches!(protection, Protection::ResourceAlias(_)) {
+                continue;
+            }
             writeln!(out, "ea_api_status_t {prefix}_link(ea_transition_t *, {source}, {target}, const {attrs} *, {edge} *);").unwrap();
             writeln!(
                 out,
@@ -181,17 +192,6 @@ fn declare_object_calls(out: &mut String, schema: &Schema) -> Result<()> {
             continue;
         }
 
-        if !matches!(
-            ty,
-            Type::Record {
-                protection: Some(
-                    super::idl::Protection::Object { .. } | super::idl::Protection::MemoryResource
-                ),
-                ..
-            }
-        ) {
-            continue;
-        }
         let prefix = c_prefix(name);
         let ty = c_type(schema, name);
         writeln!(

@@ -192,6 +192,94 @@ ea_policy_result_t ea_ipm_Rules_mapping_constraint(const ea_context_t *ctx)
     }
 }
 
+#[test]
+fn resource_aliases_are_read_only_relations() {
+    let idl = r#"#include <effect.idl>
+module ipm {
+    @ea::object_type @ea::lifecycle(ea::EXPLICIT)
+    struct MemoryRegion { uint64 state; };
+    @ea::resource_record(ea::RESOURCE_MEMORY_BYTES)
+    struct MemoryResource { uint64 extent; };
+    @ea::resource_reference("::ipm::MemoryResource")
+    struct MemoryResourceRef { ea::ResourceRef value; };
+    @ea::resource_alias("::ipm::MemoryResource")
+    struct ResourceAlias {
+        MemoryResourceRef source_ref;
+        MemoryResourceRef target_ref;
+        uint64 source_offset;
+        uint64 target_offset;
+        uint64 length;
+    };
+    interface Rules {
+        @ea::resource_constraint("::ipm::MemoryRegion")
+        @ea::reads("::ipm::ResourceAlias")
+        ea::PolicyResult mapping();
+    };
+};"#;
+    let c = r#"#include <effect.h>
+ea_policy_result_t ea_ipm_Rules_mapping_constraint(const ea_context_t *ctx)
+{
+    ea_ipm_ResourceAliasRef_t edge;
+    ea_ipm_ResourceAlias_t alias;
+    ea_ipm_MemoryResourceRef_t first;
+    ea_ipm_MemoryResourceRef_t second;
+    uint64_t count = 0u;
+    if (ea_ipm_ResourceAlias_ref_at(ea_context_before(ctx), NULL, NULL, 0u, &edge, &first, &second, &alias) != Ok)
+        return Error;
+    if (ea_ipm_ResourceAlias_count(ea_context_after(ctx), &first, &alias.target_ref, &count) != Ok)
+        return Error;
+    if (alias.length == 0u)
+        return Reject;
+    return Pass;
+}"#;
+    let build = |schema: &str, policy: &str| {
+        compile(
+            "::ipm",
+            "1.0.0",
+            &[source("alias.idl", schema)],
+            &[source("alias.c", policy)],
+        )
+    };
+    build(idl, c).unwrap();
+    let sources = [source("alias.idl", idl)];
+    let header = eac::bind_c(None, &sources, &[]).unwrap();
+    assert!(header.contains("ea_ipm_ResourceAlias_count("));
+    assert!(header.contains("ea_ipm_ResourceAlias_ref_at("));
+    for op in ["link", "unlink", "create", "destroy", "update"] {
+        assert!(!header.contains(&format!("ea_ipm_ResourceAlias_{op}(")));
+    }
+    let rust = eac::bind_rust(None, &sources, &[]).unwrap();
+    assert!(!rust.contains("impl Value for ea_ipm_ResourceAlias"));
+    for invalid in [
+        idl.replace("uint64 length;", "uint32 length;"),
+        idl.replace("uint64 source_offset;", "uint64 offset;"),
+        idl.replace("ResourceAlias {", "ResourceAlias { uint64 extra;"),
+        idl.replace("MemoryResourceRef source_ref;", "uint64 source_ref;"),
+        idl.replace(
+            "interface Rules",
+            "struct Bad { ResourceAlias alias; }; interface Rules",
+        ),
+        idl.replace(
+            "interface Rules",
+            "struct Bad { ResourceAliasRef alias; }; interface Rules",
+        ),
+        idl.replace(
+            "reads(\"::ipm::ResourceAlias",
+            "reads(\"::ipm::MemoryResource",
+        ),
+    ] {
+        assert!(build(&invalid, c).is_err());
+    }
+    for invalid in [
+        c.replace("&first, &second", "&first, &first"),
+        c.replace("&alias.target_ref", "&edge"),
+        c.replace("ResourceAlias_count", "ResourceAlias_link"),
+        c.replace("ResourceAlias_t alias;", "ResourceAlias_t alias = {0u};"),
+    ] {
+        assert!(build(idl, &invalid).is_err());
+    }
+}
+
 fn run(directory: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_eac"))
         .current_dir(directory)

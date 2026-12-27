@@ -29,6 +29,7 @@ pub(super) struct ReferenceField {
 #[derive(Clone, Debug)]
 pub(super) enum Protection {
     MemoryResource,
+    ResourceAlias(String),
     Object {
         lifecycle: u8,
         references: BTreeMap<usize, ReferenceField>,
@@ -299,7 +300,7 @@ impl Schema {
         }
         // 関係ごとに独立した参照型を作り、他の辺やオブジェクトとの混用を防ぐ。
         if let Type::Record {
-            protection: Some(Protection::Relation { .. }),
+            protection: Some(Protection::Relation { .. } | Protection::ResourceAlias(_)),
             ..
         } = &kind
         {
@@ -540,7 +541,7 @@ impl Schema {
 
     pub fn reference_to(&self, target: &str) -> Result<&str> {
         let mut wrappers = self.types.iter().filter_map(|(name, ty)| {
-            matches!(ty, Type::Reference(object) if object == target).then_some(name.as_str())
+            matches!(ty, Type::Reference(object) | Type::ResourceRef(object) if object == target).then_some(name.as_str())
         });
         match (wrappers.next(), wrappers.next()) {
             (Some(name), None) => Ok(name),
@@ -548,6 +549,33 @@ impl Schema {
                 "relation endpoint {target} requires one typed reference wrapper"
             ))),
         }
+    }
+
+    // 評価専用の参照は要求や永続属性に格納しない。
+    pub fn resource_ref(&self, ty: &Type) -> bool {
+        match ty {
+            Type::ResourceRef(_) => true,
+            Type::Edge(name) => matches!(
+                self.types.get(name),
+                Some(Type::Record {
+                    protection: Some(Protection::ResourceAlias(_)),
+                    ..
+                })
+            ),
+            _ => false,
+        }
+    }
+
+    fn allows_embedding(&self, name: &str) -> bool {
+        let ty = &self.types[name];
+        !self.resource_ref(ty)
+            && !matches!(
+                ty,
+                Type::Record {
+                    protection: Some(_),
+                    ..
+                }
+            )
     }
 
     pub fn resolve(&mut self) -> Result<()> {
@@ -574,6 +602,28 @@ impl Schema {
         }
         let mut sizes = BTreeMap::new();
         for (name, kind) in &self.types {
+            if let Type::Record {
+                fields,
+                protection: Some(Protection::ResourceAlias(target)),
+            } = kind
+            {
+                let reference = self.reference_to(target)?;
+                let expected = [
+                    ("source_ref", reference),
+                    ("target_ref", reference),
+                    ("source_offset", U64),
+                    ("target_offset", U64),
+                    ("length", U64),
+                ];
+                if !matches!(self.types[reference], Type::ResourceRef(_))
+                    || !fields
+                        .iter()
+                        .map(|(field, ty)| (field.as_str(), ty.as_str()))
+                        .eq(expected)
+                {
+                    return Err(Error::Source(format!("invalid resource alias {name}")));
+                }
+            }
             if let Type::ResourceRef(target) = kind
                 && (!matches!(
                     self.types.get(target),
@@ -589,7 +639,9 @@ impl Schema {
                 && (!matches!(
                     self.types.get(target),
                     Some(Type::Record {
-                        protection: Some(Protection::Relation { .. }),
+                        protection: Some(
+                            Protection::Relation { .. } | Protection::ResourceAlias(_)
+                        ),
                         ..
                     })
                 ) || name != &format!("{target}Ref"))
@@ -627,7 +679,9 @@ impl Schema {
                     && matches!(
                         self.types.get(name),
                         Some(Type::Record {
-                            protection: Some(Protection::MemoryResource),
+                            protection: Some(
+                                Protection::MemoryResource | Protection::ResourceAlias(_)
+                            ),
                             ..
                         })
                     )
@@ -759,14 +813,7 @@ impl Schema {
             Type::Enum(_) => (5, 1, false),
             Type::Reference(_) | Type::ResourceRef(_) | Type::Edge(_) => (19, 2, true),
             Type::Array { element, length } => {
-                if matches!(
-                    self.types[element],
-                    Type::ResourceRef(_)
-                        | Type::Record {
-                            protection: Some(_),
-                            ..
-                        }
-                ) {
+                if !self.allows_embedding(element) {
                     return Err(Error::Source(format!("protected array element {element}")));
                 }
                 let item = self.value_bound(element, sizes, open, depth + 1)?;
@@ -780,14 +827,9 @@ impl Schema {
             Type::Record { fields, protection } => {
                 let (mut bytes, mut depth_needed, mut references) = (9, 1, false);
                 for (index, (_, kind)) in fields.iter().enumerate() {
-                    if matches!(
-                        self.types[kind],
-                        Type::ResourceRef(_)
-                            | Type::Record {
-                                protection: Some(_),
-                                ..
-                            }
-                    ) {
+                    let endpoint =
+                        index < 2 && matches!(protection, Some(Protection::ResourceAlias(_)));
+                    if !endpoint && !self.allows_embedding(kind) {
                         return Err(Error::Source(format!(
                             "protected object {kind} cannot be embedded by value"
                         )));
@@ -798,6 +840,7 @@ impl Schema {
                     let annotated = matches!(protection, Some(Protection::Object { references, .. })
                         if references.contains_key(&index));
                     if protection.is_some()
+                        && !endpoint
                         && (annotated != field.references
                             || (annotated && !matches!(self.types[kind], Type::Reference(_))))
                     {
@@ -986,6 +1029,14 @@ fn structure(
             return Err(tokens.error("memory resource requires one uint64 extent field"));
         }
         Some(Protection::MemoryResource)
+    } else if let [(annotation, args)] = attrs.as_slice()
+        && annotation == "resource_alias"
+    {
+        let target = arg(tokens, args, "target", Kind::String)?;
+        if !valid_qualified(target) {
+            return Err(tokens.error("resource alias target must be fully qualified"));
+        }
+        Some(Protection::ResourceAlias(target.into()))
     } else if attrs.iter().any(|(name, _)| name == "relation") {
         Some(relation(tokens, attrs)?)
     } else {

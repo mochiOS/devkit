@@ -825,7 +825,9 @@ impl Compiler<'_, '_> {
                         | Type::Edge(_)
                         | Type::Record {
                             protection: Some(
-                                idl::Protection::Relation { .. } | idl::Protection::MemoryResource
+                                idl::Protection::Relation { .. }
+                                    | idl::Protection::MemoryResource
+                                    | idl::Protection::ResourceAlias(_)
                             ),
                             ..
                         }
@@ -902,7 +904,9 @@ impl Compiler<'_, '_> {
         if matches!(
             self.schema.types[kind],
             Type::Record {
-                protection: Some(idl::Protection::MemoryResource),
+                protection: Some(
+                    idl::Protection::MemoryResource | idl::Protection::ResourceAlias(_)
+                ),
                 ..
             }
         ) {
@@ -1139,12 +1143,30 @@ impl Compiler<'_, '_> {
             })
             .ok_or_else(|| self.tokens.error(&format!("unsupported C call {name}")))?;
         if let Type::Record {
+            protection: Some(idl::Protection::ResourceAlias(target)),
+            ..
+        } = &self.schema.types[kind]
+        {
+            if !matches!(opcode, 10 | 11) {
+                return Err(self
+                    .tokens
+                    .error("resource aliases are read-only relations"));
+            }
+            return self.relation_read(kind, [target, target], opcode + 4, input, level);
+        }
+        if let Type::Record {
             protection: Some(idl::Protection::Relation { endpoints, .. }),
             ..
         } = &self.schema.types[kind]
         {
             return match opcode {
-                10 | 11 => self.relation_read(kind, endpoints, opcode + 4, input, level),
+                10 | 11 => self.relation_read(
+                    kind,
+                    [&endpoints[0], &endpoints[1]],
+                    opcode + 4,
+                    input,
+                    level,
+                ),
                 21 => self.relation_change(kind, endpoints, 25, input, level),
                 23 | 24 => self.relation_change(kind, endpoints, opcode, input, level),
                 _ => Err(self.tokens.error("invalid relation operation")),
@@ -1192,7 +1214,7 @@ impl Compiler<'_, '_> {
     fn relation_read(
         &mut self,
         kind: &str,
-        endpoints: &[String; 2],
+        endpoints: [&str; 2],
         opcode: u8,
         view: Expr,
         level: usize,

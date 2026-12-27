@@ -41,14 +41,15 @@ pub fn bind_rust(
                 }
                 out.push_str("            _ => None,\n        }\n    }\n}\n");
             }
-            Type::ResourceRef(_) => {
-                // 実資源参照は評価専用。要求を送信する Value は実装しない。
-                writeln!(out, "\n#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub struct {native} {{ pub id: u64, pub generation: u64 }}").unwrap();
-            }
-            Type::Reference(_) | Type::Edge(_) => {
+            Type::ResourceRef(_) | Type::Reference(_) | Type::Edge(_) => {
+                if schema.resource_ref(kind) {
+                    // 実資源の参照は評価中だけ有効で、要求の送信には使わない。
+                    writeln!(out, "\n#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub struct {native} {{ pub id: u64, pub generation: u64 }}").unwrap();
+                    continue;
+                }
                 writeln!(out, "\n#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub struct {native} {{ pub value: ObjectRef }}\nimpl Value for {native} {{\n    fn encode(&self, wire: &mut Writer<'_>) -> Option<()> {{ self.value.encode(wire) }}\n    fn decode(wire: &mut Reader<'_>) -> Option<Self> {{ Some(Self {{ value: ObjectRef::decode(wire)? }}) }}\n}}").unwrap();
             }
-            Type::Record { fields, .. } => {
+            Type::Record { fields, protection } => {
                 writeln!(
                     out,
                     "\n#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub struct {native} {{"
@@ -56,6 +57,10 @@ pub fn bind_rust(
                 .unwrap();
                 for (field, kind) in fields {
                     writeln!(out, "    pub field_{field}: {},", rust_type(&schema, kind)).unwrap();
+                }
+                if matches!(protection, Some(super::idl::Protection::ResourceAlias(_))) {
+                    out.push_str("}\n");
+                    continue;
                 }
                 let count = fields.len();
                 writeln!(out, "}}\nimpl Value for {native} {{\n    fn encode(&self, wire: &mut Writer<'_>) -> Option<()> {{\n        wire.put(4, {count})?;").unwrap();
