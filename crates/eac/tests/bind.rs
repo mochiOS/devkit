@@ -13,6 +13,37 @@ fn idl(text: &str) -> [Source<'_>; 1] {
 }
 
 #[test]
+fn checks_enum_constants_against_emitted_c_names() {
+    let declaration = |text: &str| format!("module names {{ {text} }};");
+    let query = |text: &str| {
+        QUERY.replace(
+            "module measurement {",
+            &format!("module measurement {{ {text}"),
+        )
+    };
+    let effect =
+        |text: &str| EFFECT.replace("module inventory {", &format!("module inventory {{ {text}"));
+    for source in [
+        declaration("enum Mode { t };"),
+        declaration("enum A { b_c }; enum A_b { c };"),
+        declaration("enum A { b_t }; struct A_b { uint64 value; };"),
+        "module object { struct ref { uint64 id; }; };".to_owned(),
+        query("enum Flags { decode };").replace("boolean accepted;", "Flags accepted;"),
+        query("enum Flags { encode };").replace("boolean enabled;", "Flags enabled;"),
+        query("enum Queries { report_submit };"),
+        query("enum Queries { report_authorize };"),
+        query("enum Queries { report_decode_reply };"),
+        effect("enum Operations { revise_transition };"),
+        effect("enum Item_ref { check };"),
+    ] {
+        let error = bind_c(None, &idl(&source), &[]).unwrap_err();
+        assert!(error.to_string().contains("collid"), "{error}");
+    }
+    let unused = declaration("enum Mode { encode, decode, submit };");
+    assert!(bind_c(None, &idl(&unused), &[]).is_ok());
+}
+
+#[test]
 fn generates_native_policy_types_and_typed_client_wrappers() {
     let query = bind_c(None, &idl(QUERY), &[]).unwrap();
     let effect = bind_c(None, &idl(EFFECT), &[]).unwrap();

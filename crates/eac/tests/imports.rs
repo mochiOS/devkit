@@ -58,6 +58,34 @@ fn success(output: Output) {
 }
 
 #[test]
+fn enum_constants_cannot_shadow_another_modules_policy() {
+    let key = SigningKey::from_bytes(&[14; 32]);
+    let public = key.verifying_key().to_bytes();
+    let first = provider("1.0.0", CONTRACT_C, &key);
+    let idl = "module contract_Rules {
+        enum loaded { invariant };
+        interface Local { @ea::invariant ea::PolicyResult ready(); };
+    };";
+    let source = "ea_policy_result_t ea_contract_Rules_Local_ready_invariant(const ea_state_t *state) { return Pass; }";
+    let second = build("::contract_Rules", "1.0.0", idl, source, &[]).unwrap();
+    let second = sign(&second, &key).unwrap();
+    for (a, b) in [(&first, &second), (&second, &first)] {
+        let error = eac::create_boot_catalog(&[(a, &public), (b, &public)]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("ea_contract_Rules_loaded_invariant")
+        );
+    }
+    let error = build("::contract_Rules", "1.0.0", idl, source, &[&first]).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("ea_contract_Rules_loaded_invariant")
+    );
+}
+
+#[test]
 fn rejects_colliding_bindings_across_signed_modules() {
     let key = SigningKey::from_bytes(&[12; 32]);
     let public = key.verifying_key().to_bytes();

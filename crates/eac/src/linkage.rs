@@ -22,6 +22,7 @@ pub(crate) fn c_prefix(name: &str) -> String {
 // 補助関数の名前はモジュール内で閉じる。
 #[derive(Default)]
 pub(crate) struct Bindings<'a> {
+    pub(crate) symbols: crate::compile::symbols::Symbols,
     modules: BTreeMap<String, &'a str>,
     types: BTreeMap<String, &'a str>,
     operations: BTreeMap<String, &'a str>,
@@ -127,6 +128,12 @@ impl<'a> Module<'a> {
                 Ok((name, description.array()?))
             })
             .collect::<Result<_>>()?;
+        bindings.symbols.module(
+            &types,
+            operations.array()?,
+            constraints.array()?,
+            invariants.array()?,
+        )?;
         Ok(Self {
             name,
             pin,

@@ -2,6 +2,7 @@ mod bind;
 mod bind_rust;
 mod idl;
 mod policy;
+pub(crate) mod symbols;
 mod syntax;
 
 use crate::{Envelope, Error, Result, cbor::Encoder, encode_unsigned, linkage::Imports};

@@ -103,6 +103,7 @@ pub(super) fn binding_schema(
     for name in schema.operations.keys().chain(schema.policies.keys()) {
         bindings.operation(name)?;
     }
+    bindings.symbols.schema(&schema)?;
     Ok((owner.into(), schema))
 }
 
