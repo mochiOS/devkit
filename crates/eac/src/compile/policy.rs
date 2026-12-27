@@ -1072,6 +1072,9 @@ impl Compiler<'_, '_> {
             return Expr::new(POLICY, Node::Call(index, Box::new(input)));
         }
         if input.ty == CONTEXT {
+            if name == "ea_authority_check" {
+                return self.authority_check(input, level);
+            }
             let accessor = match name {
                 "ea_context_subject" => Some((1, idl::OBJECT_REF)),
                 "ea_context_request_key" => Some((6, idl::REQUEST_KEY)),
@@ -1273,6 +1276,36 @@ impl Compiler<'_, '_> {
         Expr::new(
             STATUS,
             Node::TypedHost(opcode, kind.into(), arguments, outputs),
+        )
+    }
+
+    fn authority_check(&mut self, context: Expr, level: usize) -> Result<Expr> {
+        // C の引数は汎用参照だが、HOST 5 は型消去前の Ref(T) を受け取る。
+        self.tokens.expect(",")?;
+        let target = self.expression(1, level)?;
+        let Node::TypedHost(8, kind, mut args, _) = target.node else {
+            return Err(self
+                .tokens
+                .error("expected a typed ref_erase call as authority target"));
+        };
+        if !self.entry.reads.contains(&kind) {
+            return Err(self
+                .tokens
+                .error("authority target requires a declared read"));
+        }
+        let reference = args.pop().expect("typed reference erasure");
+        self.tokens.expect(",")?;
+        let rights = self.expression(1, level)?;
+        let rights = self.convert(rights, U64)?;
+        self.tokens.expect(")")?;
+        if reference.has_side_effect || rights.has_side_effect {
+            return Err(self
+                .tokens
+                .error("authority arguments cannot contain side effects"));
+        }
+        Expr::new(
+            POLICY,
+            Node::TypedHost(5, kind, vec![context, reference, rights], Vec::new()),
         )
     }
 

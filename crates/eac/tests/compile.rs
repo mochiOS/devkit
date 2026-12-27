@@ -81,6 +81,42 @@ fn checks_erased_object_references_against_declared_views() {
     }
 }
 
+#[test]
+fn authority_check_keeps_the_static_target_type() {
+    let idl = IDL.replace(
+        "struct Request {",
+        r#"
+        @ea::reference("::example::Record")
+        struct RecordRef { ea::ObjectRef value; };
+        struct Request {"#,
+    );
+    let c = CONSTRAINTS.replace(
+        "if (count > 7u)",
+        "
+        ea_example_RecordRef_t ref;
+        if (ea_example_Record_ref_at(ea_context_before(ctx), 0u, &ref) != Ok) return Error;
+        if (ea_authority_check(ctx, ea_example_Record_ref_erase(ref), 2u) != Pass)
+            return Reject;
+        if (count > 7u)",
+    );
+    let module = artifact(&idl, OPERATIONS, &c).unwrap();
+    assert!(module.windows(5).any(|w| w == [0x83, 0x18, 0x34, 5, 0x81]));
+    for invalid in [
+        c.replace(
+            "ea_example_Record_ref_erase(ref)",
+            "ea_context_subject(ctx)",
+        ),
+        c.replace("ea_example_Record_ref_erase(ref)", "ref"),
+        c.replace(
+            "ea_authority_check(ctx,",
+            "ea_authority_check(ea_context_before(ctx),",
+        ),
+        c.replace("ref), 2u)", "ref), ref)"),
+    ] {
+        assert!(artifact(&idl, OPERATIONS, &invalid).is_err());
+    }
+}
+
 fn run(directory: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_eac"))
         .current_dir(directory)
