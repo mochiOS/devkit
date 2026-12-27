@@ -5207,6 +5207,18 @@ name = "mochios-system-image"
 version = "0.1.0"
 
 [[patch.unused]]
+name = "mnu"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "plugkit"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "ext4plus"
+version = "0.1.0-rc.2"
+
+[[patch.unused]]
 name = "mochi-user-newlib-runtime"
 version = "0.1.0"
 
@@ -5267,21 +5279,9 @@ name = "mochios-virtio-gpu-protocol"
 version = "0.1.0"
 
 [[patch.unused]]
-name = "ext4plus"
-version = "0.1.0-rc.2"
+name = "mochios-mdriver-protocol"
+version = "0.1.0"
 
 [[patch.unused]]
 name = "bootui"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "mnu"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "plugkit"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "mochios-mdriver-protocol"
 version = "0.1.0"
