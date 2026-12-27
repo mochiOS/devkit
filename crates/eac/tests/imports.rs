@@ -58,6 +58,43 @@ fn success(output: Output) {
 }
 
 #[test]
+fn signs_shared_values_without_an_executable_policy() {
+    let files = tempfile::tempdir().unwrap();
+    let dir = files.path();
+    let idl = format!("{} }};", CONTRACT_IDL.split_once("interface").unwrap().0);
+    fs::write(dir.join("types.idl"), idl).unwrap();
+    let args = [
+        "compile",
+        "--module",
+        "::contract",
+        "--version",
+        "1.0.0",
+        "--idl",
+        "types.idl",
+        "--output",
+        "types.eam",
+    ];
+    success(run(dir, &args));
+
+    let key = SigningKey::from_bytes(&[16; 32]);
+    let public = key.verifying_key().to_bytes();
+    let shared = sign(&fs::read(dir.join("types.eam")).unwrap(), &key).unwrap();
+    let query = sign(&consumer(&[&shared]).unwrap(), &key).unwrap();
+    eac::create_boot_catalog(&[(&shared, &public), (&query, &public)]).unwrap();
+
+    for invalid in [
+        "module contract {};",
+        "module contract { @ea::object_type @ea::lifecycle(ea::EXPLICIT) struct Item { uint64 state; }; };",
+        CONTRACT_IDL,
+    ] {
+        fs::write(dir.join("types.idl"), invalid).unwrap();
+        let mut check = args[..7].to_vec();
+        check[0] = "check";
+        assert!(!run(dir, &check).status.success());
+    }
+}
+
+#[test]
 fn enum_constants_cannot_shadow_another_modules_policy() {
     let key = SigningKey::from_bytes(&[14; 32]);
     let public = key.verifying_key().to_bytes();

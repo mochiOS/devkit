@@ -68,9 +68,7 @@ pub fn compile_with_imports(
     let imports = Imports::read(artifacts)?;
     let mut schema = read_schema(module, idl, &imports)?;
     if schema.policies.is_empty() && schema.operations.is_empty() {
-        return Err(Error::Source(
-            "the selected module has no policy or Effect".into(),
-        ));
+        check_shared_values(module, &schema, &imports, sources)?;
     }
     let entries = schema.entries()?;
     if entries.len() > 4096 {
@@ -130,6 +128,39 @@ pub fn compile_with_imports(
     )?;
     imports.check_subject(&Envelope::parse(&artifact)?)?;
     Ok(artifact)
+}
+
+// 第34.9節の共有型。実行コードも保護対象の定義も持たない。
+fn check_shared_values(
+    module: &str,
+    schema: &Schema,
+    imports: &Imports<'_>,
+    sources: &[Source<'_>],
+) -> Result<()> {
+    let mut defined = false;
+    for (name, ty) in &schema.types {
+        if name.starts_with("::ea::") {
+            continue;
+        }
+        if !matches!(
+            ty,
+            Type::Enum(_)
+                | Type::Array { .. }
+                | Type::Record {
+                    protection: None,
+                    ..
+                }
+        ) {
+            return Err(Error::Source(format!("expected shared value type: {name}")));
+        }
+        defined |= imports.module_of(name, module) == Some(module);
+    }
+    if !defined || !sources.is_empty() {
+        return Err(Error::Source(
+            "a type-only module must define values without C sources".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn read_schema(module: &str, sources: &[Source<'_>], imports: &Imports<'_>) -> Result<Schema> {

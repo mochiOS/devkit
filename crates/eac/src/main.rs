@@ -36,10 +36,10 @@ fn main() -> ExitCode {
         }
         Err(CliError::Usage) => {
             eprintln!(
-                "usage: eac check --module NAME --version X.Y.Z --idl FILE --source FILE [--import EAM]"
+                "usage: eac check --module NAME --version X.Y.Z --idl FILE [--source FILE] [--import EAM]"
             );
             eprintln!(
-                "       eac compile --module NAME --version X.Y.Z --idl FILE --source FILE [--import EAM] --output FILE"
+                "       eac compile --module NAME --version X.Y.Z --idl FILE [--source FILE] [--import EAM] --output FILE"
             );
             eprintln!(
                 "       eac bind --idl FILE --lang c|rust --out-dir DIR [--module NAME] [--import EAM]"
@@ -228,7 +228,7 @@ fn compile_options(args: &[OsString], produce_output: bool) -> Result<CompileOpt
             _ => return Err(CliError::Usage),
         }
     }
-    if idl.is_empty() || sources.is_empty() || produce_output != output.is_some() {
+    if idl.is_empty() || produce_output != output.is_some() {
         return Err(CliError::Usage);
     }
     if idl.len() + sources.len() > 64 {
