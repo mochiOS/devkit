@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"MOCHSES1";
@@ -84,16 +84,7 @@ impl SessionStore {
 
     pub fn save(&self, session: &ApplicationSession) -> std::io::Result<()> {
         let bytes = encode(session)?;
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let temporary = temporary_path(&self.path);
-        let mut file = File::create(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, &self.path)?;
-        sync_directory(parent);
-        Ok(())
+        crate::snapshot::save(&self.path, &bytes)
     }
 
     pub fn load(&self) -> std::io::Result<Option<ApplicationSession>> {
@@ -114,9 +105,7 @@ impl SessionStore {
     pub fn clear(&self) -> std::io::Result<bool> {
         match fs::remove_file(&self.path) {
             Ok(()) => {
-                if let Some(parent) = self.path.parent() {
-                    sync_directory(parent);
-                }
+                crate::snapshot::sync_parent(&self.path)?;
                 Ok(true)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -292,27 +281,12 @@ fn read_string_at(bytes: &[u8], offset: &mut usize, length: usize) -> std::io::R
     Ok(value)
 }
 
-fn temporary_path(path: &Path) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|name| name.to_os_string())
-        .unwrap_or_else(|| "session".into());
-    name.push(".new");
-    path.with_file_name(name)
-}
-
 fn invalid_input(message: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
 }
 
 fn invalid_data(message: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
-}
-
-fn sync_directory(directory: &Path) {
-    if let Ok(file) = File::open(directory) {
-        let _ = file.sync_all();
-    }
 }
 
 #[cfg(test)]

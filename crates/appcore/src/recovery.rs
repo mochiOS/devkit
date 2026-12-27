@@ -1,7 +1,7 @@
 //! Atomic autosave-in-place recovery records for document applications.
 
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"MOCHRCV1";
@@ -35,16 +35,7 @@ impl RecoveryStore {
     pub fn save(&self, record: &RecoveryRecord) -> std::io::Result<()> {
         validate_identifier(&record.identifier)?;
         let bytes = encode(record)?;
-        fs::create_dir_all(&self.directory)?;
-        let destination = self.path_for(&record.identifier);
-        let temporary = self.directory.join(format!(".{}.new", record.identifier));
-        let mut file = File::create(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, &destination)?;
-        sync_directory(&self.directory);
-        Ok(())
+        crate::snapshot::save(&self.path_for(&record.identifier), &bytes)
     }
 
     pub fn load(&self, identifier: &str) -> std::io::Result<Option<RecoveryRecord>> {
@@ -65,7 +56,7 @@ impl RecoveryStore {
         validate_identifier(identifier)?;
         match fs::remove_file(self.path_for(identifier)) {
             Ok(()) => {
-                sync_directory(&self.directory);
+                crate::snapshot::sync_parent(&self.path_for(identifier))?;
                 Ok(true)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -219,12 +210,6 @@ fn read_string(bytes: &[u8], offset: &mut usize, length: usize) -> std::io::Resu
 
 fn invalid_data(message: &'static str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, message)
-}
-
-fn sync_directory(directory: &Path) {
-    if let Ok(file) = File::open(directory) {
-        let _ = file.sync_all();
-    }
 }
 
 #[cfg(test)]
