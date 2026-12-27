@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const POLICY: &str = "::ea::PolicyResult";
 pub(super) const STATUS: &str = "::ea::ApiStatus";
+pub(super) const REQUEST_KEY: &str = "::ea::RequestKey";
+pub(super) const OBJECT_REF: &str = "::ea::ObjectRef";
+pub(super) const RESOURCE_REF: &str = "::ea::ResourceRef";
 pub(super) const MODE: &str = "::ea::RequestMode";
 pub(super) const CONTEXT: &str = "::ea::Context";
 pub(super) const VIEW: &str = "::ea::View";
@@ -55,6 +58,7 @@ pub(super) enum Type {
     Reference(String),
     Edge(String),
     Handle(u8),
+    CoreRef(u8),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -781,7 +785,7 @@ impl Schema {
                 }
                 (bytes, depth_needed, references)
             }
-            Type::Handle(_) => {
+            Type::CoreRef(_) | Type::Handle(_) => {
                 return Err(Error::Source(format!(
                     "handle {name} cannot occur in a value type"
                 )));
@@ -1105,7 +1109,7 @@ pub(super) fn c_type(schema: &Schema, name: &str) -> String {
         Type::Array { .. } | Type::Record { .. } | Type::Reference(_) | Type::Edge(_) => {
             format!("{}_t", c_prefix(name))
         }
-        Type::Handle(_) => unreachable!("handle has no Query output type"),
+        Type::CoreRef(_) | Type::Handle(_) => unreachable!("handle has no Query output type"),
     }
 }
 

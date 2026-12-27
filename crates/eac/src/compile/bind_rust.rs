@@ -21,7 +21,7 @@ pub fn bind_rust(
         }
         let native = rust_type(&schema, name);
         match kind {
-            Type::Integer { .. } | Type::Bool | Type::Handle(_) => {}
+            Type::Integer { .. } | Type::Bool | Type::CoreRef(_) | Type::Handle(_) => {}
             Type::Array { element, length } => {
                 writeln!(
                     out,
@@ -127,6 +127,6 @@ fn rust_type(schema: &Schema, name: &str) -> String {
         | Type::Edge(_) => {
             format!("{}_t", c_prefix(name))
         }
-        Type::Handle(_) => unreachable!("handle in Rust bindings"),
+        Type::CoreRef(_) | Type::Handle(_) => unreachable!("handle in Rust bindings"),
     }
 }

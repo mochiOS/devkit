@@ -65,7 +65,7 @@ pub fn compile_with_imports(
         return Err(Error::Limit);
     }
     let imports = Imports::read(artifacts)?;
-    let schema = read_schema(module, idl, &imports)?;
+    let mut schema = read_schema(module, idl, &imports)?;
     if schema.policies.is_empty() && schema.operations.is_empty() {
         return Err(Error::Source(
             "the selected module has no policy or Effect".into(),
@@ -75,6 +75,23 @@ pub fn compile_with_imports(
     if entries.len() > 4096 {
         return Err(Error::Limit);
     }
+    // 要求キーは評価専用。IDL の引数や永続属性の型解決後に追加する。
+    schema
+        .types
+        .insert(idl::OBJECT_REF.into(), Type::CoreRef(11));
+    schema
+        .types
+        .insert(idl::RESOURCE_REF.into(), Type::CoreRef(12));
+    schema.types.insert(
+        idl::REQUEST_KEY.into(),
+        Type::Record {
+            fields: vec![
+                ("scope".into(), idl::OBJECT_REF.into()),
+                ("serial".into(), idl::U64.into()),
+            ],
+            protection: None,
+        },
+    );
     let mut functions = BTreeMap::new();
     for source in sources {
         let tokens = Tokens::new(
@@ -90,6 +107,17 @@ pub fn compile_with_imports(
         }
     }
     policy::check_calls(&functions)?;
+    // 既存モジュールの型番号と署名対象は変えない。
+    if !functions.values().any(|f| {
+        f.code
+            .iter()
+            .any(|op| matches!(op, Instruction::Host(6, _)))
+            || f.locals.iter().any(|ty| ty == idl::REQUEST_KEY)
+    }) {
+        for name in [idl::OBJECT_REF, idl::RESOURCE_REF, idl::REQUEST_KEY] {
+            schema.types.remove(name);
+        }
+    }
     let artifact = encode_module(
         module,
         [*major, *minor, *patch],
@@ -238,6 +266,10 @@ fn encode_module(
                 out.uint(5);
                 out.text(target);
                 out.uint(if matches!(kind, Type::Edge(_)) { 2 } else { 0 });
+            }
+            Type::CoreRef(tag) => {
+                out.array(1);
+                out.uint(*tag);
             }
             Type::Handle(kind) => {
                 out.array(3);

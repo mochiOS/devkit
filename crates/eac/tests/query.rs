@@ -102,6 +102,31 @@ fn checks_output_initialization_on_every_success_path() {
 }
 
 #[test]
+fn reads_request_key_from_context() {
+    let compile_key = |body: &str| query(IDL, &C.replace("*value = request->threshold;", body));
+    let bytes = compile_key(
+        "const ea_request_key_t key = ea_context_request_key(ctx); *value = key.serial;",
+    )
+    .unwrap();
+    assert!(bytes.windows(5).any(|w| w == [0x83, 0x18, 0x34, 6, 0x80]));
+    let signer = SigningKey::from_bytes(&[3; 32]);
+    verify(
+        &sign(&bytes, &signer).unwrap(),
+        signer.verifying_key().as_bytes(),
+    )
+    .unwrap();
+    compile_key("*value = ea_context_request_key(ctx).serial;").unwrap();
+    for body in [
+        "*value = ea_context_request_key(ctx).scope;",
+        "*value = ea_context_request_key(ctx).scope.id;",
+        "*value = ea_context_request_key(request).serial;",
+        "ea_request_key_t key = {0u, 1u}; *value = key.serial;",
+    ] {
+        assert!(compile_key(body).is_err(), "{body}");
+    }
+}
+
+#[test]
 fn writes_nested_arrays_of_records() {
     let idl = IDL.replace(
         "struct Report {",

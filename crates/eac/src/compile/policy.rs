@@ -380,7 +380,7 @@ fn default_output(
         Type::Integer { .. } => Literal::Unsigned(0),
         Type::Bool => Literal::Bool(false),
         Type::Enum(entries) => Literal::Unsigned(entries[0].1.into()),
-        Type::Reference(_) | Type::Edge(_) | Type::Handle(_) => {
+        Type::Reference(_) | Type::Edge(_) | Type::CoreRef(_) | Type::Handle(_) => {
             return Err(Error::Source(format!(
                 "unsupported Query output type {kind}"
             )));
@@ -897,6 +897,11 @@ impl Compiler<'_, '_> {
                 .tokens
                 .error("brace initializer requires a record type"));
         };
+        if kind == idl::REQUEST_KEY {
+            return Err(self
+                .tokens
+                .error("request keys come from the evaluation context"));
+        }
         if fields.is_empty() {
             return Err(self
                 .tokens
@@ -1068,6 +1073,7 @@ impl Compiler<'_, '_> {
         }
         if input.ty == CONTEXT {
             let accessor = match name {
+                "ea_context_request_key" => Some((6, idl::REQUEST_KEY)),
                 "ea_context_mode" => Some((2, MODE)),
                 "ea_context_before" => Some((3, VIEW)),
                 "ea_context_after" => Some((4, VIEW)),
@@ -1484,6 +1490,7 @@ impl Compiler<'_, '_> {
             "bool" => Some(BOOL),
             "ea_policy_result_t" => Some(POLICY),
             "ea_api_status_t" => Some(STATUS),
+            "ea_request_key_t" => Some(idl::REQUEST_KEY),
             "ea_request_mode_t" => Some(MODE),
             _ => None,
         };

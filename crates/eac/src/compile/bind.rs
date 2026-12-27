@@ -145,7 +145,7 @@ fn declare_type<'a>(
         Type::Array { element, length } => {
             writeln!(out, "typedef {} {ty}[{length}];", c_type(schema, element)).unwrap();
         }
-        Type::Integer { .. } | Type::Bool | Type::Handle(_) => {}
+        Type::Integer { .. } | Type::Bool | Type::CoreRef(_) | Type::Handle(_) => {}
     }
     out.push_str("#endif\n\n");
 }
@@ -360,7 +360,7 @@ fn emit_encode(out: &mut String, ty: &Type, direction: Direction) {
             }
             out.push_str(";\n");
         }
-        Type::Handle(_) => unreachable!("handle in wire type"),
+        Type::CoreRef(_) | Type::Handle(_) => unreachable!("handle in wire type"),
     }
 }
 
@@ -439,7 +439,7 @@ fn emit_decode(out: &mut String, ty: &Type, direction: Direction) {
             }
             out.push_str(";\n");
         }
-        Type::Handle(_) => unreachable!("handle in wire type"),
+        Type::CoreRef(_) | Type::Handle(_) => unreachable!("handle in wire type"),
     }
 }
 
