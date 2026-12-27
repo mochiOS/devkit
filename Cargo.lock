@@ -5195,22 +5195,6 @@ dependencies = [
 ]
 
 [[patch.unused]]
-name = "mochios-mdriver-protocol"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "mochios-boot-selection"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "mochios-mdriver-protocol"
-version = "0.1.0"
-
-[[patch.unused]]
-name = "mochios-system-image"
-version = "0.1.0"
-
-[[patch.unused]]
 name = "mnu"
 version = "0.1.0"
 
@@ -5219,7 +5203,7 @@ name = "plugkit"
 version = "0.1.0"
 
 [[patch.unused]]
-name = "bootui"
+name = "mochios-mdriver-protocol"
 version = "0.1.0"
 
 [[patch.unused]]
@@ -5284,4 +5268,20 @@ version = "0.1.0"
 
 [[patch.unused]]
 name = "mochios-virtio-gpu-protocol"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "mochios-boot-selection"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "mochios-mdriver-protocol"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "mochios-system-image"
+version = "0.1.0"
+
+[[patch.unused]]
+name = "bootui"
 version = "0.1.0"

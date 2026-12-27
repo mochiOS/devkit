@@ -95,6 +95,14 @@ pub(super) fn binding_schema(
     let imports = Imports::read(artifacts)?;
     imports.check_inputs(owner)?;
     let schema = read_schema(owner, sources, &imports)?;
+    let mut bindings = imports.bindings;
+    bindings.module(owner)?;
+    for name in schema.types.keys() {
+        bindings.declaration(name)?;
+    }
+    for name in schema.operations.keys().chain(schema.policies.keys()) {
+        bindings.operation(name)?;
+    }
     Ok((owner.into(), schema))
 }
 

@@ -127,9 +127,7 @@ pub fn compile_with_imports(
         &functions,
         &imports,
     )?;
-    if !artifacts.is_empty() {
-        imports.check_subject(&Envelope::parse(&artifact)?)?;
-    }
+    imports.check_subject(&Envelope::parse(&artifact)?)?;
     Ok(artifact)
 }
 

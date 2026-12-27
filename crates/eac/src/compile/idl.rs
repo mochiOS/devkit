@@ -1278,9 +1278,7 @@ fn member_of(name: &str, scope: &str) -> bool {
         .is_some_and(|suffix| suffix.starts_with("::"))
 }
 
-pub(super) fn c_prefix(name: &str) -> String {
-    format!("ea_{}", name.trim_start_matches("::").replace("::", "_"))
-}
+pub(super) use crate::linkage::c_prefix;
 
 pub(super) fn role_name(name: &str, suffix: &str) -> String {
     format!("{}_{suffix}", c_prefix(name))

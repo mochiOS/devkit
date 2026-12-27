@@ -58,6 +58,61 @@ fn success(output: Output) {
 }
 
 #[test]
+fn rejects_colliding_bindings_across_signed_modules() {
+    let key = SigningKey::from_bytes(&[12; 32]);
+    let public = key.verifying_key().to_bytes();
+    let source =
+        "ea_policy_result_t ea_a_b_C_ok_invariant(const ea_state_t *state) { return Pass; }";
+    let first = "module a_b { interface C { @ea::invariant ea::PolicyResult ok(); }; };";
+    let second = "module a { interface b_C { @ea::invariant ea::PolicyResult ok(); }; };";
+    let a = sign(&build("::a_b", "1.0.0", first, source, &[]).unwrap(), &key).unwrap();
+    let b = sign(&build("::a", "1.0.0", second, source, &[]).unwrap(), &key).unwrap();
+
+    for (left, right) in [(&a, &b), (&b, &a)] {
+        let result = eac::create_boot_catalog(&[(left, &public), (right, &public)]);
+        assert!(matches!(result, Err(eac::Error::Source(message)) if message.contains("collid")));
+    }
+
+    let idl = [Source {
+        name: "a.idl",
+        text: second,
+    }];
+    let collision = |error: eac::Error| assert!(error.to_string().contains("collid"), "{error}");
+    collision(eac::bind_c(Some("::a"), &idl, &[&a]).unwrap_err());
+    collision(eac::bind_rust(Some("::a"), &idl, &[&a]).unwrap_err());
+    collision(build("::a", "1.0.0", second, source, &[&a]).unwrap_err());
+    collision(verify_with_imports(&b, &public, &[&a]).unwrap_err());
+}
+
+#[test]
+fn checks_module_guards_and_type_names_without_merging_unrelated_declarations() {
+    let key = SigningKey::from_bytes(&[13; 32]);
+    let public = key.verifying_key().to_bytes();
+    let module = |owner: &str, record: &str, rule: &str| {
+        let idl = format!(
+            "module {owner} {{ struct {record} {{ uint64 value; }};
+             interface Rules {{ @ea::invariant ea::PolicyResult {rule}(); }}; }};"
+        );
+        let source = format!(
+            "ea_policy_result_t ea_{owner}_Rules_{rule}_invariant(const ea_state_t *state) {{ return Pass; }}"
+        );
+        let unsigned = build(&format!("::{owner}"), "1.0.0", &idl, &source, &[]).unwrap();
+        sign(&unsigned, &key).unwrap()
+    };
+    let first = module("a_b", "Point", "first");
+    let catalog = |second: &[u8]| eac::create_boot_catalog(&[(&first, &public), (second, &public)]);
+    assert!(catalog(&module("a", "Point", "second")).is_ok());
+    for second in [
+        module("a", "b_Point", "second"),
+        module("A_B", "Other", "second"),
+    ] {
+        assert!(
+            matches!(catalog(&second), Err(eac::Error::Source(message)) if message.contains("collid"))
+        );
+    }
+}
+
+#[test]
 fn compiles_signs_and_verifies_pinned_imports_through_the_cli() {
     let files = tempfile::tempdir().unwrap();
     let dir = files.path();

@@ -14,6 +14,55 @@ pub(crate) struct Pin {
     pub hash: [u8; 32],
 }
 
+pub(crate) fn c_prefix(name: &str) -> String {
+    format!("ea_{}", name.trim_start_matches("::").replace("::", "_"))
+}
+
+// 第26.2節。ヘッダーのガード、型、公開操作はそれぞれ別の名前空間で照合する。
+// 補助関数の名前はモジュール内で閉じる。
+#[derive(Default)]
+pub(crate) struct Bindings<'a> {
+    modules: BTreeMap<String, &'a str>,
+    types: BTreeMap<String, &'a str>,
+    operations: BTreeMap<String, &'a str>,
+}
+
+impl<'a> Bindings<'a> {
+    fn insert(names: &mut BTreeMap<String, &'a str>, name: &'a str, shared: bool) -> Result<()> {
+        let key = c_prefix(name).to_ascii_lowercase();
+        if let Some(previous) = names.insert(key, name)
+            && (!shared || previous != name)
+        {
+            return Err(Error::Source(format!(
+                "C binding names collide: {previous} and {name}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn module(&mut self, name: &'a str) -> Result<()> {
+        let key = c_prefix(name).to_ascii_lowercase();
+        match self.modules.insert(key, name) {
+            None => Ok(()),
+            Some(previous) if previous == name => {
+                Err(Error::Source(format!("duplicate EAM import {name}")))
+            }
+            Some(previous) => Err(Error::Source(format!(
+                "C module guards collide: {previous} and {name}"
+            ))),
+        }
+    }
+
+    pub(crate) fn declaration(&mut self, name: &'a str) -> Result<()> {
+        // 同一の型の再掲は許す。定義元と記述子の一致は依存関係の検査で確認する。
+        Self::insert(&mut self.types, name, true)
+    }
+
+    pub(crate) fn operation(&mut self, name: &'a str) -> Result<()> {
+        Self::insert(&mut self.operations, name, false)
+    }
+}
+
 struct Module<'a> {
     name: &'a str,
     pin: Pin,
@@ -22,10 +71,31 @@ struct Module<'a> {
 }
 
 impl<'a> Module<'a> {
-    fn read(envelope: &Envelope<'a>) -> Result<Self> {
-        let [name, version, requires, types, ..] =
-            cbor::decode(envelope.payload)?.array()?.fields::<9>()?;
+    fn read(envelope: &Envelope<'a>, bindings: &mut Bindings<'a>) -> Result<Self> {
+        let [
+            name,
+            version,
+            requires,
+            types,
+            _,
+            operations,
+            constraints,
+            invariants,
+            _,
+        ] = cbor::decode(envelope.payload)?.array()?.fields::<9>()?;
         let name = name.text()?;
+        bindings.module(name)?;
+        for table in [operations, constraints, invariants] {
+            for item in table.array()?.values() {
+                let field = item?
+                    .array()?
+                    .values()
+                    .next()
+                    .ok_or(Error::Format("missing operation name"))??;
+                bindings.operation(field.text()?)?;
+            }
+        }
+
         let pin = Pin {
             version: read_version(version.array()?)?,
             hash: envelope.header[24..56].try_into().unwrap(),
@@ -52,7 +122,9 @@ impl<'a> Module<'a> {
             .values()
             .map(|entry| {
                 let [name, description] = entry?.array()?.fields()?;
-                Ok((name.text()?, description.array()?))
+                let name = name.text()?;
+                bindings.declaration(name)?;
+                Ok((name, description.array()?))
             })
             .collect::<Result<_>>()?;
         Ok(Self {
@@ -76,6 +148,7 @@ fn read_version(version: Array<'_>) -> Result<[u16; 3]> {
 
 pub(crate) struct Imports<'a> {
     modules: BTreeMap<&'a str, Module<'a>>,
+    pub(crate) bindings: Bindings<'a>,
 }
 
 impl<'a> Imports<'a> {
@@ -89,16 +162,14 @@ impl<'a> Imports<'a> {
             return Err(Error::Limit);
         }
         let mut modules = BTreeMap::new();
+        let mut bindings = Bindings::default();
         for data in artifacts {
             let envelope = Envelope::parse(data)?;
             payload::validate(envelope.payload)?;
-            let module = Module::read(&envelope)?;
-            let name = module.name;
-            if modules.insert(name, module).is_some() {
-                return Err(Error::Source(format!("duplicate EAM import {name}")));
-            }
+            let module = Module::read(&envelope, &mut bindings)?;
+            modules.insert(module.name, module);
         }
-        Ok(Self { modules })
+        Ok(Self { modules, bindings })
     }
 
     pub(crate) fn pins(&self) -> impl ExactSizeIterator<Item = (&str, Pin)> + '_ {
@@ -147,8 +218,9 @@ impl<'a> Imports<'a> {
         Ok(())
     }
 
-    pub(crate) fn check_subject(&self, envelope: &Envelope<'_>) -> Result<()> {
-        self.check_graph(&Module::read(envelope)?)
+    pub(crate) fn check_subject(mut self, envelope: &Envelope<'a>) -> Result<()> {
+        let subject = Module::read(envelope, &mut self.bindings)?;
+        self.check_graph(&subject)
     }
 
     pub(crate) fn check_inputs(&self, subject: &str) -> Result<()> {
