@@ -25,6 +25,39 @@ fn artifact(idl: &str, operations: &str, constraints: &str) -> eac::Result<Vec<u
 }
 
 #[test]
+fn candidate_view_requires_a_completed_transition() {
+    let idl = IDL
+        .replace(
+            "@ea::effect",
+            "@ea::effect\n        @ea::reads(\"::example::Record\")",
+        )
+        .replace(
+            "ea::PolicyResult valid_level();",
+            "@ea::reads(\"::example::Record\")\n        ea::PolicyResult valid_level();",
+        );
+    for (marker, allowed) in [
+        ("if (!request->enabled", false),
+        ("uint32_t level =", false),
+        ("if (request->level !=", true),
+    ] {
+        assert!(OPERATIONS.contains(marker));
+        let before = OPERATIONS.replace(
+            marker,
+            &format!("uint64_t n = 0u;\n    if (ea_example_Record_count(ea_context_before(ctx), &n) != Ok) return Error;\n    {marker}"),
+        );
+        artifact(&idl, &before, CONSTRAINTS).unwrap();
+        let after = before.replace("ea_context_before", "ea_context_after");
+        assert_eq!(artifact(&idl, &after, CONSTRAINTS).is_ok(), allowed);
+    }
+    artifact(
+        &idl,
+        OPERATIONS,
+        &CONSTRAINTS.replace("ea_context_before", "ea_context_after"),
+    )
+    .unwrap();
+}
+
+#[test]
 fn local_references_are_scoped_and_typed() {
     let compile_body = |body: &str| {
         let text = CONSTRAINTS.replace("if (count > 9u)", body);

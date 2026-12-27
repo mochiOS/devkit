@@ -1102,7 +1102,10 @@ impl Compiler<'_, '_> {
                 "ea_context_request_key" => Some((6, idl::REQUEST_KEY)),
                 "ea_context_mode" => Some((2, MODE)),
                 "ea_context_before" => Some((3, VIEW)),
-                "ea_context_after" => Some((4, VIEW)),
+                "ea_context_after" if self.entry.has_candidate => Some((4, VIEW)),
+                "ea_context_after" => {
+                    return Err(self.tokens.error("no candidate view in this policy role"));
+                }
                 _ => None,
             };
             if let Some((opcode, result)) = accessor {

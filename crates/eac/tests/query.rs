@@ -20,6 +20,31 @@ fn query(idl: &str, c: &str) -> eac::Result<Vec<u8>> {
 }
 
 #[test]
+fn query_cannot_read_a_transition_candidate() {
+    query(IDL, C).unwrap();
+    assert!(query(IDL, &C.replace("ea_context_before", "ea_context_after")).is_err());
+
+    let idl = IDL.replace(
+        "interface Queries {",
+        r#"interface Queries {
+        @ea::operation_constraint("::measurement::Queries::report")
+        @ea::reads("::measurement::Sample")
+        ea::PolicyResult gate();"#,
+    );
+    let gate = r#"
+ea_policy_result_t ea_measurement_Queries_gate_constraint(
+    const ea_context_t *ctx, const ea_measurement_Request_t *request)
+{
+    uint64_t n = 0u;
+    if (ea_measurement_Sample_count(ea_context_before(ctx), &n) != Ok) return Error;
+    return Pass;
+}"#;
+    query(&idl, &format!("{C}{gate}")).unwrap();
+    let invalid = gate.replace("ea_context_before", "ea_context_after");
+    assert!(query(&idl, &format!("{C}{invalid}")).is_err());
+}
+
+#[test]
 fn compiles_signs_and_verifies_scalar_and_nested_record_queries() {
     let unsigned = query(IDL, C).unwrap();
     let key = SigningKey::from_bytes(&[2; 32]);

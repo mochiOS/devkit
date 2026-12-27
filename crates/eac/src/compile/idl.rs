@@ -102,6 +102,7 @@ pub(super) struct Policy {
 
 pub(super) struct Entry {
     pub role: Role,
+    pub has_candidate: bool,
     pub request: Option<String>,
     pub reads: BTreeSet<String>,
     pub writes: BTreeSet<String>,
@@ -908,6 +909,7 @@ impl Schema {
                     suffix,
                     Entry {
                         role,
+                        has_candidate: false,
                         request: Some(operation.request.clone()),
                         reads: operation.reads.clone(),
                         writes: if role == Role::Transition {
@@ -921,17 +923,17 @@ impl Schema {
             }
         }
         for (name, policy) in &self.policies {
-            let (suffix, request) = match policy.role {
-                Role::Invariant => ("invariant", None),
-                Role::ResourceConstraint => ("constraint", None),
-                Role::OperationConstraint => (
-                    "constraint",
-                    Some(
-                        self.operations[policy.target.as_ref().unwrap()]
-                            .request
-                            .clone(),
-                    ),
-                ),
+            let (suffix, request, has_candidate) = match policy.role {
+                Role::Invariant => ("invariant", None, false),
+                Role::ResourceConstraint => ("constraint", None, true),
+                Role::OperationConstraint => {
+                    let operation = &self.operations[policy.target.as_ref().unwrap()];
+                    (
+                        "constraint",
+                        Some(operation.request.clone()),
+                        operation.query.is_none(),
+                    )
+                }
                 _ => unreachable!(),
             };
             add(
@@ -939,6 +941,7 @@ impl Schema {
                 suffix,
                 Entry {
                     role: policy.role,
+                    has_candidate,
                     request,
                     reads: policy.reads.clone(),
                     writes: BTreeSet::new(),
