@@ -1,0 +1,1038 @@
+//! Cooperative filesystem jobs: bounded copy chunks and one directory entry per step.
+//! A transfer is staged beside its destination; cancellation never publishes a partial copy.
+use std::fs::{self, File, OpenOptions, ReadDir};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Copy,
+    Move,
+    Delete,
+}
+#[derive(Clone, Copy)]
+pub enum Activity {
+    Copying,
+    Moving,
+    Deleting,
+    Cancelling,
+    Cleaning,
+    Finishing,
+}
+#[derive(Clone, Copy)]
+pub enum Collision {
+    Replace,
+    KeepBoth,
+    Skip,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Completed(Option<PathBuf>),
+    Cancelled,
+    Skipped,
+}
+
+// A cross-device move may spend many frames copying. Never walk the live
+// source tree to decide what to delete: it may contain new or replaced items.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ItemStamp {
+    #[cfg(unix)]
+    identity: (u64, u64),
+    file_type: fs::FileType,
+    length: u64,
+    modified: std::time::SystemTime,
+}
+
+impl ItemStamp {
+    fn read(metadata: &fs::Metadata) -> io::Result<Self> {
+        if !metadata.is_file() && !metadata.is_dir() {
+            return Err(io::Error::other("Source type changed during transfer"));
+        }
+        Self::snapshot(metadata)
+    }
+
+    // Deletion applies to the directory entry itself, including a symlink.
+    pub fn snapshot(metadata: &fs::Metadata) -> io::Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            identity: (metadata.dev(), metadata.ino()),
+            file_type: metadata.file_type(),
+            length: metadata.len(),
+            modified: metadata.modified()?,
+        })
+    }
+
+    pub fn unchanged(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path)
+            .and_then(|metadata| Self::snapshot(&metadata))
+            .is_ok_and(|now| now == *self)
+    }
+
+    fn check(&self, path: &Path, removing: bool) -> io::Result<()> {
+        let now = Self::read(&fs::symlink_metadata(path)?)?;
+        // Removing our own children changes a directory's length and mtime.
+        // remove_dir below still refuses to remove any unrecorded children.
+        #[cfg(unix)]
+        if removing
+            && self.file_type.is_dir()
+            && now.file_type.is_dir()
+            && self.identity == now.identity
+        {
+            return Ok(());
+        }
+        if *self == now {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "Item changed during transfer: {}",
+            path.display()
+        )))
+    }
+}
+
+fn access_bits(mut permissions: fs::Permissions) -> fs::Permissions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(permissions.mode() & 0o777);
+    }
+    permissions
+}
+
+enum Work {
+    Copy(PathBuf, PathBuf),
+    Directory(ReadDir, PathBuf),
+    Bytes(File, File, ItemStamp, u64),
+    Delete(PathBuf),
+    DeleteDirectory(ReadDir, PathBuf),
+    RemoveDirectory(PathBuf),
+    FinishDirectory(PathBuf, fs::Permissions),
+    VerifySources(usize),
+    RemoveCopied,
+    Compare(File, File, PathBuf, ItemStamp),
+}
+#[derive(Clone, Copy)]
+enum Phase {
+    Copying,
+    Committing,
+    Cleaning,
+    Cancelling,
+    Deleting,
+}
+
+pub struct Operation {
+    kind: Kind,
+    bytes: u64,
+    items: u64,
+    source: PathBuf,
+    destination: Option<PathBuf>,
+    stage: Option<PathBuf>,
+    backup: Option<PathBuf>,
+    work: Vec<Work>,
+    phase: Phase,
+    conflict: bool,
+    replacement: Option<ItemStamp>,
+    result: Option<Result<Outcome, String>>,
+    failure: Option<String>,
+    skipped: bool,
+    copied_move: bool,
+    copied: Vec<(PathBuf, ItemStamp)>,
+}
+
+pub fn entry_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+impl Operation {
+    pub fn new(kind: Kind, source: PathBuf, directory: &Path) -> io::Result<Self> {
+        let name = source.file_name().unwrap_or_default();
+        let destination = directory.join(name);
+        Self::to_path(kind, source, &destination)
+    }
+
+    /// Start a transfer with an explicit final path, without merging directories.
+    /// Existing entries require an explicit collision decision before publication.
+    pub fn to_path(kind: Kind, source: PathBuf, target: &Path) -> io::Result<Self> {
+        let metadata = fs::symlink_metadata(&source)?;
+        let mut operation = Self {
+            kind,
+            bytes: 0,
+            items: 0,
+            source: source.clone(),
+            destination: None,
+            stage: None,
+            backup: None,
+            work: Vec::new(),
+            phase: Phase::Deleting,
+            conflict: false,
+            replacement: None,
+            result: None,
+            failure: None,
+            skipped: false,
+            copied_move: false,
+            copied: Vec::new(),
+        };
+        if kind == Kind::Delete {
+            operation.work.push(Work::Delete(source));
+            return Ok(operation);
+        }
+        let directory = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let directory = fs::canonicalize(directory)?;
+        let name = target
+            .file_name()
+            .ok_or_else(|| io::Error::other("Invalid destination name"))?;
+        if source.file_name().is_none() {
+            return Err(io::Error::other("Cannot transfer a filesystem root"));
+        }
+        let destination = directory.join(name);
+        let canonical_source = fs::canonicalize(&source)?;
+        if metadata.is_dir() && directory.starts_with(&canonical_source) {
+            return Err(io::Error::other("A folder cannot be placed inside itself"));
+        }
+        if kind == Kind::Move && destination == canonical_source {
+            return Err(io::Error::other("The item is already in this folder"));
+        }
+        operation.conflict = entry_exists(&destination)?;
+        operation.destination = Some(destination);
+        operation.phase = Phase::Copying;
+        Ok(operation)
+    }
+
+    pub fn source(&self) -> &Path {
+        &self.source
+    }
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    pub fn items(&self) -> u64 {
+        self.items
+    }
+    pub fn replacing(&self) -> bool {
+        self.replacement.is_some()
+    }
+
+    pub fn conflict(&self) -> Option<&Path> {
+        self.conflict.then(|| self.destination.as_deref()).flatten()
+    }
+    pub fn cancellable(&self) -> bool {
+        self.result.is_none()
+            && (self.conflict || matches!(self.phase, Phase::Copying | Phase::Deleting))
+    }
+    pub fn activity(&self) -> Activity {
+        match self.phase {
+            Phase::Cancelling => Activity::Cleaning,
+            Phase::Cleaning | Phase::Committing => Activity::Finishing,
+            _ => match self.kind {
+                Kind::Copy => Activity::Copying,
+                Kind::Move => Activity::Moving,
+                Kind::Delete => Activity::Deleting,
+            },
+        }
+    }
+    pub fn take_result(&mut self) -> Option<Result<Outcome, String>> {
+        self.result.take()
+    }
+
+    pub fn resolve(&mut self, choice: Collision) -> io::Result<()> {
+        self.resolve_reserving(choice, |_| false)
+    }
+
+    pub fn resolve_reserving(
+        &mut self,
+        choice: Collision,
+        reserved: impl Fn(&Path) -> bool,
+    ) -> io::Result<()> {
+        if !self.conflict {
+            return Ok(());
+        }
+        match choice {
+            Collision::Skip => {
+                self.cancel();
+                self.skipped = true;
+            }
+            Collision::Replace => {
+                let destination = self.destination.as_ref().unwrap();
+                let target = fs::canonicalize(destination)?;
+                let source = fs::canonicalize(&self.source)?;
+                if source == target || source.starts_with(&target) {
+                    return Err(io::Error::other(
+                        "Cannot replace the source or a containing folder; choose Keep Both",
+                    ));
+                }
+                self.replacement = Some(ItemStamp::read(&fs::symlink_metadata(destination)?)?);
+            }
+            Collision::KeepBoth => {
+                let target = self.destination.as_ref().unwrap();
+                let parent = target.parent().unwrap();
+                let stem = target.file_stem().unwrap_or_default().to_string_lossy();
+                let extension = target
+                    .extension()
+                    .map(|e| format!(".{}", e.to_string_lossy()))
+                    .unwrap_or_default();
+                for index in 2..u32::MAX {
+                    let candidate = parent.join(format!("{stem} {index}{extension}"));
+                    if !reserved(&candidate) && !entry_exists(&candidate)? {
+                        self.destination = Some(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+        self.conflict = false;
+        Ok(())
+    }
+
+    pub fn cancel(&mut self) {
+        if !self.cancellable() {
+            return;
+        }
+        self.conflict = false;
+        self.work.clear(); // Close open file handles before removing staging files.
+        if let Some(stage) = self.stage.take() {
+            self.work.push(Work::Delete(stage));
+        }
+        self.phase = Phase::Cancelling;
+    }
+
+    pub fn tick(&mut self) {
+        if self.result.is_some() || self.conflict {
+            return;
+        }
+        let start = Instant::now();
+        for _ in 0..32 {
+            if let Err(error) = self.step() {
+                // Keep source and previous destination on errors. Remove staging cooperatively.
+                let detail = format!("{}: {error}", self.source.display());
+                self.work.clear();
+                if self.failure.is_some()
+                    || self.backup.is_some()
+                    || (self.copied_move
+                        && matches!(self.phase, Phase::Committing | Phase::Cleaning))
+                {
+                    self.result = Some(Err(format!(
+                        "{detail}. Recovery data: {}. Destination: {}. Completed deletions cannot be undone",
+                        self.stage.as_deref().unwrap_or(&self.source).display(),
+                        self.destination
+                            .as_deref()
+                            .unwrap_or(&self.source)
+                            .display()
+                    )));
+                } else {
+                    self.failure = Some(detail);
+                    if let Some(stage) = self.stage.take() {
+                        self.work.push(Work::Delete(stage));
+                    }
+                    self.phase = Phase::Cancelling;
+                }
+                break;
+            }
+            if self.result.is_some() || self.conflict || start.elapsed() >= Duration::from_millis(3)
+            {
+                break;
+            }
+        }
+    }
+
+    fn start_copy_move(&mut self) {
+        self.copied_move = true;
+        self.phase = Phase::Copying;
+        self.work.push(Work::VerifySources(0));
+        self.work.push(Work::Copy(
+            self.source.clone(),
+            self.stage.as_ref().unwrap().join("item"),
+        ));
+    }
+
+    fn step(&mut self) -> io::Result<()> {
+        if let Some(work) = self.work.pop() {
+            match work {
+                Work::Copy(source, target) => {
+                    let metadata = fs::symlink_metadata(&source)?;
+                    if metadata.file_type().is_symlink() {
+                        return Err(io::Error::other(
+                            "Copying symbolic links is not supported yet",
+                        ));
+                    }
+                    if self.copied_move {
+                        self.copied
+                            .push((source.clone(), ItemStamp::read(&metadata)?));
+                    }
+                    if metadata.is_dir() {
+                        let mut builder = fs::DirBuilder::new();
+                        #[cfg(unix)]
+                        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                        builder.create(&target)?;
+                        // Apply the original access bits after creating all children,
+                        // including in a read-only directory.
+                        self.work.push(Work::FinishDirectory(
+                            target.clone(),
+                            metadata.permissions(),
+                        ));
+                        self.items += 1;
+                        self.work
+                            .push(Work::Directory(fs::read_dir(source)?, target));
+                    } else if metadata.is_file() {
+                        let input = File::open(source)?;
+                        let output = OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&target)?;
+                        let version = ItemStamp::read(&metadata)?;
+                        let remaining = version.length;
+                        self.work
+                            .push(Work::Bytes(input, output, version, remaining));
+                    } else {
+                        return Err(io::Error::other(
+                            "Only regular files and folders can be copied",
+                        ));
+                    }
+                }
+                Work::Directory(mut entries, target) => {
+                    if let Some(entry) = entries.next() {
+                        let entry = entry?;
+                        let child = target.join(entry.file_name());
+                        self.work.push(Work::Directory(entries, target));
+                        self.work.push(Work::Copy(entry.path(), child));
+                    }
+                }
+                Work::Bytes(mut input, mut output, version, remaining) => {
+                    let mut buffer = [0u8; 64 * 1024];
+                    let count = input.read(&mut buffer)?;
+                    if count == 0 {
+                        let metadata = input.metadata()?;
+                        if remaining != 0 || ItemStamp::read(&metadata)? != version {
+                            return Err(io::Error::other("File changed during copy"));
+                        }
+                        output.flush()?;
+                        output.set_permissions(access_bits(metadata.permissions()))?;
+                        if self.copied_move {
+                            output.sync_all()?;
+                        }
+                        self.items += 1;
+                    } else {
+                        let remaining = remaining
+                            .checked_sub(count as u64)
+                            .ok_or_else(|| io::Error::other("File grew during copy"))?;
+                        output.write_all(&buffer[..count])?;
+                        self.bytes += count as u64;
+                        self.work
+                            .push(Work::Bytes(input, output, version, remaining));
+                    }
+                }
+                Work::VerifySources(index) => {
+                    if let Some((path, stamp)) = self.copied.get(index) {
+                        stamp.check(path, false)?;
+                        self.work.push(Work::VerifySources(index + 1));
+                    }
+                }
+                Work::RemoveCopied => {
+                    if let Some((path, stamp)) = self.copied.last() {
+                        stamp.check(path, true)?;
+                        let relative = path.strip_prefix(&self.source).map_err(io::Error::other)?;
+                        let target = self.destination.as_ref().unwrap();
+                        let published = if relative.as_os_str().is_empty() {
+                            target.clone()
+                        } else {
+                            target.join(relative)
+                        };
+                        // Empty directories have no file comparison to catch a
+                        // disappeared destination. Never follow a replacement link.
+                        if fs::symlink_metadata(&published)?.file_type() != stamp.file_type {
+                            return Err(io::Error::other("Destination type changed during move"));
+                        }
+                        if stamp.file_type.is_dir() {
+                            fs::remove_dir(path)?;
+                            self.copied.pop();
+                            self.work.push(Work::RemoveCopied);
+                        } else {
+                            let output = File::open(&published)?;
+                            let version = ItemStamp::read(&output.metadata()?)?;
+                            self.work.push(Work::Compare(
+                                File::open(path)?,
+                                output,
+                                published,
+                                version,
+                            ));
+                        }
+                    }
+                }
+                Work::Compare(mut original, mut published, target, version) => {
+                    // A filesystem can have coarse timestamps. Recheck actual bytes
+                    // cooperatively rather than trusting only length and mtime.
+                    let mut a = [0; 32 * 1024];
+                    let mut b = [0; 32 * 1024];
+                    let count = original.read(&mut a)?;
+                    published.read_exact(&mut b[..count])?;
+                    if a[..count] != b[..count] || (count == 0 && published.read(&mut b[..1])? != 0)
+                    {
+                        return Err(io::Error::other("Source and destination no longer match"));
+                    }
+                    if count == 0 {
+                        let (path, stamp) = self.copied.last().unwrap();
+                        version.check(&target, false)?;
+                        stamp.check(path, true)?;
+                        fs::remove_file(path)?;
+                        self.copied.pop();
+                        self.work.push(Work::RemoveCopied);
+                    } else {
+                        self.work
+                            .push(Work::Compare(original, published, target, version));
+                    }
+                }
+                Work::Delete(path) => {
+                    let metadata = fs::symlink_metadata(&path)?;
+                    if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                        self.work
+                            .push(Work::DeleteDirectory(fs::read_dir(&path)?, path));
+                    } else {
+                        fs::remove_file(path)?;
+                        self.items += 1;
+                    }
+                }
+                Work::DeleteDirectory(mut entries, path) => {
+                    if let Some(entry) = entries.next() {
+                        let entry = entry?;
+                        self.work.push(Work::DeleteDirectory(entries, path));
+                        self.work.push(Work::Delete(entry.path()));
+                    } else {
+                        self.work.push(Work::RemoveDirectory(path));
+                    }
+                }
+                Work::FinishDirectory(path, permissions) => {
+                    let directory = File::open(path)?;
+                    directory.set_permissions(access_bits(permissions))?;
+                    if self.copied_move {
+                        directory.sync_all()?;
+                    }
+                }
+                Work::RemoveDirectory(path) => {
+                    fs::remove_dir(path)?;
+                    self.items += 1;
+                }
+            }
+            return Ok(());
+        }
+        match self.phase {
+            Phase::Copying => {
+                if self.stage.is_none() {
+                    let parent = self.destination.as_ref().unwrap().parent().unwrap();
+                    // Reserve a private directory atomically, rather than racing on an unused name.
+                    for index in 0..u32::MAX {
+                        let stage =
+                            parent.join(format!(".files-transfer-{}-{index}", std::process::id()));
+                        let mut builder = fs::DirBuilder::new();
+                        #[cfg(unix)]
+                        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+                        match builder.create(&stage) {
+                            Ok(()) => {
+                                if self.kind == Kind::Copy {
+                                    self.work
+                                        .push(Work::Copy(self.source.clone(), stage.join("item")));
+                                } else {
+                                    self.phase = Phase::Committing;
+                                }
+                                self.stage = Some(stage);
+                                return Ok(());
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                self.phase = Phase::Committing;
+            }
+            Phase::Committing => {
+                let target = self.destination.as_ref().unwrap();
+                let stage = self.stage.as_ref().unwrap();
+                if self.copied_move {
+                    File::open(stage)?.sync_all()?;
+                }
+                if entry_exists(target)? {
+                    let Some(expected) = &self.replacement else {
+                        self.conflict = true;
+                        return Ok(());
+                    };
+                    // The user confirmed the old revision, not a concurrent save.
+                    expected.check(target, false)?;
+                    // Keep the old item until the staged replacement has been published.
+                    let backup = stage.join("previous");
+                    fs::rename(target, &backup)?;
+                    self.backup = Some(backup);
+                    if self.copied_move {
+                        File::open(stage)?.sync_all()?;
+                    }
+                }
+                let source = if self.kind == Kind::Move && !self.copied_move {
+                    self.source.clone()
+                } else {
+                    stage.join("item")
+                };
+                if let Err(error) = fs::rename(source, target) {
+                    if let Some(backup) = &self.backup {
+                        fs::rename(backup, target)?;
+                        self.backup = None;
+                    }
+                    if self.kind == Kind::Move
+                        && !self.copied_move
+                        && error.kind() == io::ErrorKind::CrossesDevices
+                    {
+                        self.start_copy_move();
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
+                if self.copied_move {
+                    // Never remove the source until all copied bytes and the
+                    // published directory entry have been synced successfully.
+                    File::open(target.parent().unwrap())?.sync_all()?;
+                    self.work.push(Work::RemoveCopied);
+                }
+                if let Some(backup) = self.backup.take() {
+                    self.work.push(Work::Delete(backup));
+                }
+                self.phase = Phase::Cleaning;
+            }
+            Phase::Cleaning => {
+                if let Some(stage) = self.stage.take() {
+                    fs::remove_dir(stage)?;
+                }
+                self.result = Some(Ok(Outcome::Completed(self.destination.clone())));
+            }
+            Phase::Cancelling => {
+                self.result = Some(match self.failure.take() {
+                    Some(error) => Err(error),
+                    None => Ok(if self.skipped {
+                        Outcome::Skipped
+                    } else {
+                        Outcome::Cancelled
+                    }),
+                })
+            }
+            Phase::Deleting => self.result = Some(Ok(Outcome::Completed(None))),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    struct Sandbox(PathBuf);
+    impl Sandbox {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "files-jobs-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn dir(&self, name: &str) -> PathBuf {
+            let p = self.0.join(name);
+            fs::create_dir_all(&p).unwrap();
+            p
+        }
+    }
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    fn finish(job: &mut Operation) -> Result<Outcome, String> {
+        for _ in 0..10000 {
+            job.tick();
+            if let Some(result) = job.take_result() {
+                return result;
+            }
+            assert!(job.conflict().is_none(), "unexpected conflict");
+        }
+        panic!("job did not finish")
+    }
+    fn clean(directory: &Path) {
+        assert!(!fs::read_dir(directory).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".files-transfer-")
+        }));
+    }
+
+    // Exercise the same copy fallback even on hosts with only one filesystem.
+    fn staged_move(source: &Path, dest: &Path) -> Operation {
+        let mut job = Operation::new(Kind::Move, source.into(), dest).unwrap();
+        job.step().unwrap();
+        job.start_copy_move();
+        while matches!(job.phase, Phase::Copying) {
+            job.step().unwrap();
+        }
+        job
+    }
+
+    #[test]
+    fn copied_move_removes_only_unchanged_entries() {
+        let s = Sandbox::new();
+        let root = s.dir("folder");
+        let target = s.dir("target");
+        fs::write(s.dir("folder/sub").join("a"), vec![1; 80000]).unwrap();
+        let mut job = staged_move(&root, &target);
+        finish(&mut job).unwrap();
+        assert!(!root.exists());
+        assert_eq!(
+            fs::read(target.join("folder/sub/a")).unwrap(),
+            vec![1; 80000]
+        );
+        clean(&target);
+    }
+
+    #[test]
+    fn copied_move_keeps_empty_folder_when_published_copy_disappears() {
+        let s = Sandbox::new();
+        let root = s.dir("folder");
+        let target = s.dir("target");
+        let nested = s.dir("folder/empty");
+        let mut job = staged_move(&root, &target);
+        job.step().unwrap();
+        fs::remove_dir(target.join("folder/empty")).unwrap();
+        assert!(finish(&mut job).is_err());
+        assert!(nested.is_dir());
+    }
+
+    #[test]
+    fn copied_move_never_deletes_a_late_addition() {
+        let s = Sandbox::new();
+        let root = s.dir("folder");
+        let target = s.dir("target");
+        fs::write(root.join("a"), "original").unwrap();
+        let mut job = staged_move(&root, &target);
+        job.step().unwrap();
+        fs::write(root.join("late"), "new").unwrap();
+        assert!(finish(&mut job).is_err());
+        assert_eq!(fs::read(root.join("late")).unwrap(), b"new");
+        assert_eq!(fs::read(target.join("folder/a")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn copied_move_preserves_edits_replacements_and_unpublished_data() {
+        for change in ["edit", "replace", "destination", "missing"] {
+            let s = Sandbox::new();
+            let source = s.0.join("letter");
+            let target = s.dir("target");
+            fs::write(&source, "one").unwrap();
+            let mut job = staged_move(&source, &target);
+            job.step().unwrap();
+            let published = target.join("letter");
+            match change {
+                "edit" => fs::write(&source, "two").unwrap(),
+                "replace" => {
+                    fs::write(s.0.join("replacement"), "one").unwrap();
+                    fs::rename(s.0.join("replacement"), &source).unwrap();
+                }
+                "destination" => fs::write(&published, "two").unwrap(),
+                _ => fs::remove_file(&published).unwrap(),
+            }
+            assert!(finish(&mut job).is_err(), "{change}");
+            assert_eq!(
+                fs::read(&source).unwrap(),
+                if change == "edit" { b"two" } else { b"one" }
+            );
+        }
+    }
+
+    #[test]
+    fn replacing_the_destination_during_comparison_preserves_the_original() {
+        let s = Sandbox::new();
+        let source = s.0.join("document");
+        let target = s.dir("target");
+        let payload = vec![42; 70_000];
+        fs::write(&source, &payload).unwrap();
+        let mut job = staged_move(&source, &target);
+        job.step().unwrap(); // publish
+        job.step().unwrap(); // open both files
+        job.step().unwrap(); // compare first chunk
+        fs::write(s.0.join("other"), "unrelated").unwrap();
+        fs::rename(s.0.join("other"), target.join("document")).unwrap();
+        assert!(finish(&mut job).is_err());
+        assert_eq!(fs::read(&source).unwrap(), payload);
+        assert_eq!(fs::read(target.join("document")).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn copies_nested_files_and_preserves_source() {
+        let s = Sandbox::new();
+        let source = s.dir("source/nested");
+        let dest = s.dir("destination");
+        fs::write(source.join("bytes"), b"payload").unwrap();
+        let root = source.parent().unwrap().to_owned();
+        let mut job = Operation::new(Kind::Copy, root.clone(), &dest).unwrap();
+        assert_eq!(
+            finish(&mut job).unwrap(),
+            Outcome::Completed(Some(dest.join("source")))
+        );
+        assert_eq!(
+            fs::read(dest.join("source/nested/bytes")).unwrap(),
+            b"payload"
+        );
+        assert!(root.join("nested/bytes").is_file());
+        clean(&dest);
+    }
+    #[test]
+    fn cancellation_removes_partial_copy_without_touching_source() {
+        let s = Sandbox::new();
+        let dest = s.dir("destination");
+        let source = s.0.join("big");
+        let payload = vec![42; 128 * 1024];
+        fs::write(&source, &payload).unwrap();
+        let mut job = Operation::new(Kind::Copy, source.clone(), &dest).unwrap();
+        // tick() can yield after any step, including staging alone on a busy disk.
+        job.step().unwrap(); // reserve staging
+        job.step().unwrap(); // open the files
+        job.step().unwrap(); // copy one chunk
+        assert!(job.bytes > 0 && job.bytes < payload.len() as u64);
+        let staged = job.stage.as_ref().unwrap().join("item");
+        assert_eq!(fs::metadata(&staged).unwrap().len(), job.bytes);
+        assert!(!dest.join("big").exists());
+        job.cancel();
+        assert_eq!(finish(&mut job).unwrap(), Outcome::Cancelled);
+        assert!(!dest.join("big").exists());
+        assert_eq!(fs::read(source).unwrap(), payload);
+        clean(&dest);
+    }
+    #[test]
+    fn conflict_waits_and_keep_both_preserves_both_files() {
+        let s = Sandbox::new();
+        let dest = s.dir("destination");
+        let source = s.0.join("name.txt");
+        fs::write(&source, b"new").unwrap();
+        fs::write(dest.join("name.txt"), b"old").unwrap();
+        let mut job = Operation::new(Kind::Copy, source, &dest).unwrap();
+        job.tick();
+        assert_eq!(job.bytes, 0);
+        assert!(job.conflict().is_some());
+        job.resolve(Collision::KeepBoth).unwrap();
+        finish(&mut job).unwrap();
+        assert_eq!(fs::read(dest.join("name.txt")).unwrap(), b"old");
+        assert_eq!(fs::read(dest.join("name 2.txt")).unwrap(), b"new");
+        clean(&dest);
+    }
+    #[test]
+    fn replace_moves_whole_directory_and_cleans_old_destination() {
+        let s = Sandbox::new();
+        let source = s.dir("source/tree");
+        let dest = s.dir("destination");
+        fs::write(source.join("new"), b"new").unwrap();
+        fs::create_dir(dest.join("tree")).unwrap();
+        fs::write(dest.join("tree/old"), b"old").unwrap();
+        let mut job = Operation::new(Kind::Move, source.clone(), &dest).unwrap();
+        job.resolve(Collision::Replace).unwrap();
+        finish(&mut job).unwrap();
+        assert!(!source.exists());
+        assert!(dest.join("tree/new").exists());
+        assert!(!dest.join("tree/old").exists());
+        clean(&dest);
+    }
+    #[test]
+    fn prevents_self_descendant_and_ancestor_replacement() {
+        let s = Sandbox::new();
+        let source = s.dir("tree/nested/tree");
+        assert!(Operation::new(Kind::Copy, s.0.join("tree"), &source).is_err());
+        let mut job = Operation::new(Kind::Copy, source.clone(), &s.0).unwrap();
+        assert!(job.resolve(Collision::Replace).is_err());
+        job.cancel();
+        finish(&mut job).unwrap();
+        assert!(source.is_dir());
+    }
+    #[test]
+    fn late_conflict_skip_cleans_staging() {
+        let s = Sandbox::new();
+        let dest = s.dir("destination");
+        let source = s.0.join("a");
+        fs::write(&source, b"new").unwrap();
+        let mut job = Operation::new(Kind::Copy, source, &dest).unwrap();
+        // Create destination after staging starts, before publication.
+        job.step().unwrap();
+        fs::write(dest.join("a"), b"arrived").unwrap();
+        for _ in 0..20 {
+            job.tick();
+            if job.conflict().is_some() {
+                break;
+            }
+        }
+        assert!(job.conflict().is_some());
+        job.resolve(Collision::Skip).unwrap();
+        assert_eq!(finish(&mut job).unwrap(), Outcome::Skipped);
+        assert_eq!(fs::read(dest.join("a")).unwrap(), b"arrived");
+        clean(&dest);
+    }
+    #[test]
+    fn truncated_input_does_not_publish_a_partial_replacement() {
+        let s = Sandbox::new();
+        let dest = s.dir("destination");
+        let source = s.0.join("a");
+        fs::write(&source, vec![7; 128 * 1024]).unwrap();
+        fs::write(dest.join("a"), b"previous").unwrap();
+        let mut job = Operation::new(Kind::Copy, source.clone(), &dest).unwrap();
+        job.resolve(Collision::Replace).unwrap();
+        while job.bytes == 0 {
+            job.step().unwrap();
+        }
+        fs::write(&source, b"short").unwrap();
+        assert!(finish(&mut job).is_err());
+        assert_eq!(fs::read(dest.join("a")).unwrap(), b"previous");
+        clean(&dest);
+    }
+    #[test]
+    fn a_new_destination_revision_is_not_covered_by_replace() {
+        let s = Sandbox::new();
+        let dest = s.dir("destination");
+        let source = s.0.join("a");
+        fs::write(&source, b"copy").unwrap();
+        fs::write(dest.join("a"), b"previous").unwrap();
+        let mut job = Operation::new(Kind::Copy, source, &dest).unwrap();
+        job.resolve(Collision::Replace).unwrap();
+        job.step().unwrap();
+        fs::write(dest.join("a"), b"edited after confirmation").unwrap();
+        assert!(finish(&mut job).is_err());
+        assert_eq!(
+            fs::read(dest.join("a")).unwrap(),
+            b"edited after confirmation"
+        );
+        clean(&dest);
+    }
+    #[test]
+    fn failed_publication_restores_previous_destination() {
+        let s = Sandbox::new();
+        let dest = s.dir("destination");
+        let source = s.0.join("a");
+        fs::write(&source, b"new").unwrap();
+        fs::write(dest.join("a"), b"old").unwrap();
+        let mut job = Operation::new(Kind::Move, source.clone(), &dest).unwrap();
+        job.resolve(Collision::Replace).unwrap();
+        job.step().unwrap();
+        fs::remove_file(source).unwrap();
+        assert!(finish(&mut job).is_err());
+        assert_eq!(fs::read(dest.join("a")).unwrap(), b"old");
+        clean(&dest);
+    }
+    #[test]
+    fn deletes_tree_incrementally_and_can_stop_before_next_item() {
+        let s = Sandbox::new();
+        let source = s.dir("tree");
+        for n in 0..100 {
+            fs::write(source.join(n.to_string()), b"x").unwrap();
+        }
+        let mut job = Operation::new(Kind::Delete, source.clone(), &s.0).unwrap();
+        job.step().unwrap(); // open directory
+        job.step().unwrap(); // enumerate one entry
+        job.step().unwrap(); // remove it
+        assert_eq!(job.items, 1);
+        assert!(source.is_dir());
+        job.cancel();
+        assert_eq!(finish(&mut job).unwrap(), Outcome::Cancelled);
+        assert_eq!(fs::read_dir(&source).unwrap().count(), 99);
+        let mut job = Operation::new(Kind::Delete, source.clone(), &s.0).unwrap();
+        finish(&mut job).unwrap();
+        assert!(!source.exists());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_never_followed_during_delete_and_failed_copy_is_cleaned() {
+        let s = Sandbox::new();
+        let source = s.dir("tree");
+        let dest = s.dir("destination");
+        let external = s.dir("external");
+        fs::write(external.join("keep"), b"safe").unwrap();
+        std::os::unix::fs::symlink(&external, source.join("link")).unwrap();
+        let mut job = Operation::new(Kind::Copy, source.clone(), &dest).unwrap();
+        assert!(finish(&mut job).is_err());
+        assert!(!dest.join("tree").exists());
+        clean(&dest);
+        let mut job = Operation::new(Kind::Delete, source, &s.0).unwrap();
+        finish(&mut job).unwrap();
+        assert_eq!(fs::read(external.join("keep")).unwrap(), b"safe");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod cross_device_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn cross_device_move_syncs_and_publishes_before_removing_source() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let source = Cleanup(
+            std::env::temp_dir().join(format!("files-cross-source-{}-{nonce}", std::process::id())),
+        );
+        fs::create_dir(&source.0).unwrap();
+        let device = fs::metadata(&source.0).unwrap().dev();
+        let other = [Path::new("/dev/shm"), Path::new(env!("CARGO_MANIFEST_DIR"))]
+            .into_iter()
+            .find(|path| fs::metadata(path).is_ok_and(|metadata| metadata.dev() != device))
+            .expect("cross-device test requires a second writable filesystem");
+        let target =
+            Cleanup(other.join(format!("files-cross-target-{}-{nonce}", std::process::id())));
+        fs::create_dir(&target.0).unwrap();
+        assert_ne!(device, fs::metadata(&target.0).unwrap().dev());
+        let directory = source.0.join("folder");
+        fs::create_dir(&directory).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let bytes = vec![42; 512 * 1024];
+        fs::write(directory.join("data.bin"), &bytes).unwrap();
+        let mut operation =
+            Operation::to_path(Kind::Move, directory.clone(), &target.0.join("renamed")).unwrap();
+        let mut used_copy = false;
+        let mut result = None;
+        for _ in 0..10_000 {
+            operation.tick();
+            used_copy |= operation.copied_move;
+            if operation.copied_move && matches!(operation.phase, Phase::Copying) {
+                assert!(directory.join("data.bin").exists());
+            }
+            if let Some(value) = operation.take_result() {
+                result = Some(value.unwrap());
+                break;
+            }
+        }
+        let result = result.expect("cross-device move should finish");
+        assert!(used_copy);
+        assert_eq!(
+            fs::metadata(target.0.join("renamed")).unwrap().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            result,
+            Outcome::Completed(Some(fs::canonicalize(&target.0).unwrap().join("renamed")))
+        );
+        assert!(!directory.exists());
+        assert_eq!(fs::read(target.0.join("renamed/data.bin")).unwrap(), bytes);
+        assert!(!fs::read_dir(&target.0).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".files-transfer-")
+        }));
+    }
+}

@@ -1,4 +1,6 @@
 //! Same-filesystem output staging shared by developer tools.
+pub mod transfer;
+
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::{
