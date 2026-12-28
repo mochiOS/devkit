@@ -131,6 +131,7 @@ pub struct Operation {
     destination: Option<PathBuf>,
     stage: Option<PathBuf>,
     backup: Option<PathBuf>,
+    move_to_empty: fn(&Path, &Path) -> io::Result<()>,
     work: Vec<Work>,
     phase: Phase,
     conflict: bool,
@@ -148,6 +149,54 @@ pub fn entry_exists(path: &Path) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+// Keep the original basename as a directory entry. No journal-supplied
+// pathname is ever interpreted, even when the folder came from another user.
+const PREVIOUS: &str = "previous-v1";
+
+/// Locate the complete previous version, never the incomplete copy or remnants
+/// of cleanup. This is an observation, not a lock or evidence the writer died.
+/// A recovery client must claim the entire directory by a no-replace rename
+/// to a *separate* name, never publish it over the transfer destination.
+#[cfg(unix)]
+pub fn previous_version(stage: &Path, owner: u32) -> Option<PathBuf> {
+    let suffix = stage.file_name()?.to_str()?.strip_prefix(".files-transfer-")?;
+    let (pid, index) = suffix.split_once('-')?;
+    for part in [pid, index] {
+        if part.parse::<u32>().ok()?.to_string() != part {
+            return None;
+        }
+    }
+    let previous = stage.join(PREVIOUS);
+    for dir in [stage, previous.as_path()] {
+        let metadata = fs::symlink_metadata(dir).ok()?;
+        if !metadata.is_dir() || metadata.uid() != owner || metadata.mode() & 0o077 != 0 {
+            return None;
+        }
+    }
+    let mut entries = fs::read_dir(&previous).ok()?;
+    let entry = entries.next()?.ok()?;
+    let kind = entry.file_type().ok()?;
+    (entries.next().is_none() && (kind.is_dir() || kind.is_file())).then_some(previous)
+}
+
+fn private_directory(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
+fn retain_previous(target: &Path, stage: &Path, staging: &File, parent: &File) -> io::Result<PathBuf> {
+    let previous = stage.join(PREVIOUS);
+    private_directory(&previous)?;
+    let backup = previous.join(target.file_name().unwrap());
+    // Persist the recovery path before removing the public name.
+    staging.sync_all()?;
+    parent.sync_all()?;
+    fs::rename(target, &backup)?;
+    Ok(backup)
 }
 
 impl Operation {
@@ -169,6 +218,12 @@ impl Operation {
             destination: None,
             stage: None,
             backup: None,
+            move_to_empty: |source, target| {
+                if entry_exists(target)? {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                fs::rename(source, target)
+            },
             work: Vec::new(),
             phase: Phase::Deleting,
             conflict: false,
@@ -206,6 +261,13 @@ impl Operation {
         operation.destination = Some(destination);
         operation.phase = Phase::Copying;
         Ok(operation)
+    }
+
+    /// Use the host's conditional move for publication and rollback into
+    /// vacant names. An explicitly approved file replacement is separate.
+    pub fn with_no_replace(mut self, move_to_empty: fn(&Path, &Path) -> io::Result<()>) -> Self {
+        self.move_to_empty = move_to_empty;
+        self
     }
 
     pub fn source(&self) -> &Path {
@@ -526,10 +588,7 @@ impl Operation {
                     for index in 0..u32::MAX {
                         let stage =
                             parent.join(format!(".files-transfer-{}-{index}", std::process::id()));
-                        let mut builder = fs::DirBuilder::new();
-                        #[cfg(unix)]
-                        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-                        match builder.create(&stage) {
+                        match private_directory(&stage) {
                             Ok(()) => {
                                 if self.kind == Kind::Copy {
                                     self.work
@@ -561,7 +620,8 @@ impl Operation {
                 if self.kind == Kind::Copy || self.copied_move {
                     staging.sync_all()?;
                 }
-                if entry_exists(target)? {
+                let replacing = entry_exists(target)?;
+                if replacing {
                     let Some(expected) = &self.replacement else {
                         self.conflict = true;
                         return Ok(());
@@ -576,16 +636,20 @@ impl Operation {
                     // Regular files can be replaced with a single rename. Moving
                     // the destination aside first would leave a gap on power loss.
                     if expected.file_type.is_dir() || incoming.file_type.is_dir() {
-                        let backup = stage.join("previous");
-                        fs::rename(target, &backup)?;
+                        let backup = retain_previous(target, stage, &staging, &parent)?;
                         self.backup = Some(backup);
                     }
                 }
                 let publish = || {
-                    if self.backup.is_some() {
-                        staging.sync_all()?;
+                    if let Some(backup) = &self.backup {
+                        File::open(backup.parent().unwrap())?.sync_all()?;
+                        parent.sync_all()?;
                     }
-                    fs::rename(source, target)
+                    if replacing && self.backup.is_none() {
+                        fs::rename(source, target)
+                    } else {
+                        (self.move_to_empty)(&source, target)
+                    }
                 };
                 if let Err(error) = publish() {
                     if let Some(backup) = &self.backup {
@@ -593,9 +657,10 @@ impl Operation {
                         if entry_exists(target)? {
                             return Err(error);
                         }
-                        fs::rename(backup, target)?;
-                        self.backup = None;
+                        (self.move_to_empty)(backup, target)?;
                         parent.sync_all()?;
+                        fs::remove_dir(backup.parent().unwrap())?;
+                        self.backup = None;
                     }
                     if self.kind == Kind::Move
                         && !self.copied_move
@@ -618,8 +683,14 @@ impl Operation {
                 if self.copied_move {
                     self.work.push(Work::RemoveCopied);
                 }
-                if let Some(backup) = self.backup.take() {
-                    self.work.push(Work::Delete(backup));
+                if self.backup.is_some() {
+                    // Retire the entire version before deleting the first entry.
+                    // If recovery won the rename, never follow it to its new path.
+                    let retired = stage.join("discard");
+                    fs::rename(stage.join(PREVIOUS), &retired)?;
+                    staging.sync_all()?;
+                    self.backup = None;
+                    self.work.push(Work::Delete(retired));
                 }
             }
             Phase::Cleaning => {
@@ -962,13 +1033,85 @@ mod tests {
             while !matches!(job.phase, Phase::Cleaning) {
                 job.step().unwrap();
                 assert!(job.backup.is_none());
-                assert!(!job.stage.as_ref().unwrap().join("previous").exists());
+                assert!(!job.stage.as_ref().unwrap().join(PREVIOUS).exists());
             }
             assert_eq!(fs::read(target).unwrap(), b"updated");
             assert_eq!(source.exists(), kind == Kind::Copy);
             finish(&mut job).unwrap();
             clean(&dest);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_replacement_keeps_the_old_name_and_excludes_partial_cleanup() {
+        use std::os::unix::fs::symlink;
+        let s = Sandbox::new();
+        let target = s.dir("draft");
+        fs::write(target.join("letter"), b"original").unwrap();
+        let stage = s.0.join(".files-transfer-12-0");
+        private_directory(&stage).unwrap();
+        let uid = fs::metadata(&stage).unwrap().uid();
+        let parent = File::open(&s.0).unwrap();
+        let staging = File::open(&stage).unwrap();
+        fs::write(stage.join("item"), b"unfinished").unwrap();
+        assert!(previous_version(&stage, uid).is_none());
+        let backup = retain_previous(&target, &stage, &staging, &parent).unwrap();
+        assert!(!target.exists());
+        let previous = previous_version(&stage, uid).unwrap();
+        assert_eq!(previous.join("draft"), backup);
+        assert_eq!(fs::read(backup.join("letter")).unwrap(), b"original");
+        assert!(previous_version(&stage, uid.wrapping_add(1)).is_none());
+        let discard = stage.join("discard");
+        fs::rename(&previous, &discard).unwrap();
+        assert!(previous_version(&stage, uid).is_none());
+        symlink(&discard, &previous).unwrap();
+        assert!(previous_version(&stage, uid).is_none());
+    }
+
+    #[test]
+    fn replacing_a_directory_retires_before_cleanup() {
+        for kind in [Kind::Move, Kind::Copy] {
+            let s = Sandbox::new();
+            let dest = s.dir("destination");
+            let source = s.dir("folder");
+            fs::write(source.join("a"), b"new").unwrap();
+            fs::write(s.dir("destination/folder").join("b"), b"old").unwrap();
+            let mut job = Operation::new(kind, source, &dest).unwrap();
+            job.resolve(Collision::Replace).unwrap();
+            while !matches!(job.phase, Phase::Cleaning) {
+                job.step().unwrap();
+            }
+            let stage = job.stage.as_ref().unwrap();
+            assert!(!stage.join(PREVIOUS).exists());
+            assert_eq!(fs::read(stage.join("discard/folder/b")).unwrap(), b"old");
+            assert_eq!(fs::read(dest.join("folder/a")).unwrap(), b"new");
+            finish(&mut job).unwrap();
+            clean(&dest);
+        }
+    }
+
+    #[test]
+    fn collision_during_rollback_preserves_the_interloper_and_the_old_version() {
+        let s = Sandbox::new();
+        let dest = s.dir("destination");
+        let source = s.dir("folder");
+        fs::write(source.join("draft"), b"new").unwrap();
+        let target = dest.join("folder");
+        fs::write(&target, b"old").unwrap();
+        let mut job = Operation::new(Kind::Move, source.clone(), &dest).unwrap()
+            .with_no_replace(|from, to| {
+                if from.is_dir() {
+                    return Err(io::Error::other("publication interrupted"));
+                }
+                fs::write(to, b"other").unwrap();
+                Err(io::ErrorKind::AlreadyExists.into())
+            });
+        job.resolve(Collision::Replace).unwrap();
+        assert!(finish(&mut job).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"other");
+        assert_eq!(fs::read(source.join("draft")).unwrap(), b"new");
+        assert_eq!(fs::read(job.backup.unwrap()).unwrap(), b"old");
     }
 
     #[test]
