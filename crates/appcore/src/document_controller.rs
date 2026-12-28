@@ -618,7 +618,11 @@ fn choose_new_destination(state: &ControllerState) {
     }
     let panel = state.save_panel.borrow().as_ref().and_then(|p| p.upgrade());
     if let Some(panel) = panel.filter(|p| !p.is_visible()) {
-        present_save_panel(state, &panel);
+        let name = state.info.borrow().path.as_deref()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .map(|name| recovery_name(name, state.language));
+        show_save_panel(state, &panel, name.as_deref());
     }
 }
 
@@ -652,21 +656,41 @@ fn present_open_panel(state: &ControllerState, panel: &OpenPanel) {
     panel.show_at(directory.as_deref());
 }
 
+// Suggest a different name without probing the directory. Only the picker
+// can check for an existing copy and ask the user about replacement.
+fn recovery_name(name: &str, language: Language) -> String {
+    use mochios_workspace_protocol::MAX_FILE_PANEL_SUGGESTED_NAME_LEN as LIMIT;
+    let suffix = language.text(" copy", "のコピー");
+    let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let extension = &name[stem.len()..];
+    let budget = LIMIT.saturating_sub(suffix.len() + extension.len());
+    let prefix = &stem[..stem.floor_char_boundary(budget)];
+    let candidate = format!("{prefix}{suffix}{extension}");
+    if !prefix.is_empty() && candidate != name {
+        return candidate;
+    }
+    // An unusually long extension or truncating an existing copy can
+    // otherwise produce an invalid name or the original name again.
+    let fallback = language.text("Copy", "コピー");
+    let short = format!("{fallback}{extension}");
+    if short.len() <= LIMIT && short != name { short } else { fallback.to_owned() }
+}
+
 fn present_save_panel(state: &ControllerState, panel: &SavePanel) {
-    // The system panel completes synchronously and updates document metadata.
-    // Release the borrow before entering the panel's operation callback.
+    show_save_panel(state, panel, None);
+}
+
+fn show_save_panel(state: &ControllerState, panel: &SavePanel, suggestion: Option<&str>) {
+    // Release the borrow before the synchronous picker updates the document.
     let info = state.info.borrow().clone();
-    let suggested_name = if info.display_name == "Untitled" {
-        "Untitled.txt"
-    } else {
-        info.display_name.as_str()
-    };
-    let directory = info
-        .path
-        .as_deref()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf);
-    panel.show_for(directory.as_deref(), suggested_name);
+    let suggested_name = suggestion.unwrap_or_else(|| {
+        if info.path.is_none() && info.display_name == "Untitled" {
+            "Untitled.txt"
+        } else {
+            info.display_name.as_str()
+        }
+    });
+    panel.show_for(info.path.as_deref().and_then(Path::parent), suggested_name);
     finish_save_panel(state, panel);
 }
 
@@ -958,6 +982,22 @@ mod tests {
         assert_eq!(controller.state.pending.get(), PendingAction::None);
         assert!(controller.state.pending_open.borrow().is_none());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_suggestions_preserve_extensions_and_fit_the_picker() {
+        use mochios_workspace_protocol::MAX_FILE_PANEL_SUGGESTED_NAME_LEN as LIMIT;
+        assert_eq!(recovery_name("書類.txt", Language::Japanese), "書類のコピー.txt");
+        assert_eq!(recovery_name("a.b.txt", Language::English), "a.b copy.txt");
+        assert_eq!(recovery_name(".env", Language::English), ".env copy");
+        assert_eq!(recovery_name("Untitled", Language::English), "Untitled copy");
+        let long = format!("{}.txt", "日".repeat((LIMIT - 4) / 3));
+        let copy = recovery_name(&long, Language::Japanese);
+        assert!(copy.ends_with("のコピー.txt") && copy.len() <= LIMIT);
+        let next = recovery_name(&copy, Language::Japanese);
+        assert!(next.ends_with(".txt") && next.len() <= LIMIT && next != copy);
+        let unusual = format!("a.{}", "b".repeat(LIMIT - 2));
+        assert!(recovery_name(&unusual, Language::English).len() <= LIMIT);
     }
 
     #[test]
