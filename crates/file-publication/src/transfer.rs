@@ -37,7 +37,7 @@ pub enum Outcome {
 
 // A cross-device move may spend many frames copying. Never walk the live
 // source tree to decide what to delete: it may contain new or replaced items.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ItemStamp {
     #[cfg(unix)]
     identity: (u64, u64),
@@ -49,6 +49,10 @@ pub struct ItemStamp {
 }
 
 impl ItemStamp {
+    pub fn is_file(&self) -> bool {
+        self.file_type.is_file()
+    }
+
     fn read(metadata: &fs::Metadata) -> io::Result<Self> {
         if !metadata.is_file() && !metadata.is_dir() {
             return Err(io::Error::other("Source type changed during transfer"));
@@ -306,6 +310,12 @@ impl Operation {
     pub fn with_checked_rename(mut self, checked_rename: CheckedRename) -> Self {
         self.checked_rename = checked_rename;
         self
+    }
+
+    /// The exact entry observed when this conflict was detected. Batch callers
+    /// can compare it with their earlier preflight without a second path lookup.
+    pub fn conflict_stamp(&self) -> Option<&ItemStamp> {
+        self.conflict.as_ref()
     }
 
     pub fn conflict_unchanged(&self) -> bool {
