@@ -407,6 +407,15 @@ mod guarded_move {
 
         /// The filesystem checks the observed source and absent destination together.
         pub fn move_if_absent(&self, destination: &Path) -> io::Result<()> {
+            self.publish(destination, None)
+        }
+
+        /// Replace only the observed regular file. No retries with a fresh revision.
+        pub fn replace_observed(&self, destination: &Self) -> io::Result<()> {
+            self.publish(&destination.path, Some(destination.revision))
+        }
+
+        fn publish(&self, destination: &Path, expected: Option<FileRevision>) -> io::Result<()> {
             if !destination.is_absolute() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
@@ -417,7 +426,7 @@ mod guarded_move {
                 self.path.as_os_str().as_encoded_bytes(),
                 StatAtBase::ProcessRoot,
                 destination.as_os_str().as_encoded_bytes(),
-                Some(RenameGuard { source: self.revision, destination: None }),
+                Some(RenameGuard { source: self.revision, destination: expected }),
             ).map_err(error)?;
             Ok(())
         }
@@ -456,22 +465,46 @@ mod guarded_move {
             Err(io::ErrorKind::Unsupported.into())
         }
 
-        // Linux guarantees no replacement. Unlike the mochiOS filesystem,
-        // it cannot atomically compare the source revision within renameat2.
+        #[cfg(not(target_os = "linux"))]
+        pub fn replace_observed(&self, _: &Self) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
         #[cfg(target_os = "linux")]
-        pub fn move_if_absent(&self, destination: &Path) -> io::Result<()> {
-            use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
-            if !destination.is_absolute() {
-                return Err(io::ErrorKind::InvalidInput.into());
-            }
-            let src = std::ffi::CString::new(self.path.as_os_str().as_bytes())?;
-            let dst = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
+        fn recheck(&self) -> io::Result<()> {
+            use std::os::unix::fs::MetadataExt;
             let revision = |m: &std::fs::Metadata| {
                 (m.dev(), m.ino(), m.mode(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
             };
             if revision(&self.metadata) != revision(&std::fs::symlink_metadata(&self.path)?) {
                 return Err(io::ErrorKind::WouldBlock.into());
             }
+            Ok(())
+        }
+
+        /// Linux preview rechecks both files immediately before rename. The
+        /// kernel cannot compare both revisions atomically as mochiOS does.
+        #[cfg(target_os = "linux")]
+        pub fn replace_observed(&self, destination: &Self) -> io::Result<()> {
+            if !self.metadata.is_file() || !destination.metadata.is_file() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            self.recheck()?;
+            destination.recheck()?;
+            std::fs::rename(&self.path, &destination.path)
+        }
+
+        // Linux guarantees no replacement. Unlike the mochiOS filesystem,
+        // it cannot atomically compare the source revision within renameat2.
+        #[cfg(target_os = "linux")]
+        pub fn move_if_absent(&self, destination: &Path) -> io::Result<()> {
+            use std::os::unix::ffi::OsStrExt;
+            if !destination.is_absolute() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let src = std::ffi::CString::new(self.path.as_os_str().as_bytes())?;
+            let dst = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
+            self.recheck()?;
             // Both strings are NUL terminated and live through the syscall.
             if unsafe {
                 libc::renameat2(libc::AT_FDCWD, src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_NOREPLACE)

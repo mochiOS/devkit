@@ -41,6 +41,8 @@ pub enum Outcome {
 pub struct ItemStamp {
     #[cfg(unix)]
     identity: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
     file_type: fs::FileType,
     length: u64,
     modified: std::time::SystemTime,
@@ -59,6 +61,8 @@ impl ItemStamp {
         Ok(Self {
             #[cfg(unix)]
             identity: (metadata.dev(), metadata.ino()),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
             file_type: metadata.file_type(),
             length: metadata.len(),
             modified: metadata.modified()?,
@@ -123,18 +127,28 @@ enum Phase {
     Deleting,
 }
 
+/// Which side of this rename is the entry the user approved replacing?
+pub enum ApprovedEntry<'a> {
+    RetainSource(&'a ItemStamp),
+    ReplaceDestination { old: &'a ItemStamp, incoming: &'a ItemStamp },
+}
+
+type CheckedRename = fn(&Path, &Path, ApprovedEntry<'_>) -> io::Result<()>;
+
 pub struct Operation {
     kind: Kind,
     bytes: u64,
     items: u64,
     source: PathBuf,
+    original: ItemStamp,
     destination: Option<PathBuf>,
     stage: Option<PathBuf>,
     backup: Option<PathBuf>,
     move_to_empty: fn(&Path, &Path) -> io::Result<()>,
     work: Vec<Work>,
     phase: Phase,
-    conflict: bool,
+    conflict: Option<ItemStamp>,
+    checked_rename: CheckedRename,
     replacement: Option<ItemStamp>,
     result: Option<Result<Outcome, String>>,
     failure: Option<String>,
@@ -188,14 +202,17 @@ fn private_directory(path: &Path) -> io::Result<()> {
     builder.create(path)
 }
 
-fn retain_previous(target: &Path, stage: &Path, staging: &File, parent: &File) -> io::Result<PathBuf> {
+fn retain_previous(
+    target: &Path, stage: &Path, staging: &File, parent: &File,
+    retain: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     let previous = stage.join(PREVIOUS);
     private_directory(&previous)?;
     let backup = previous.join(target.file_name().unwrap());
     // Persist the recovery path before removing the public name.
     staging.sync_all()?;
     parent.sync_all()?;
-    fs::rename(target, &backup)?;
+    retain(target, &backup)?;
     Ok(backup)
 }
 
@@ -215,6 +232,7 @@ impl Operation {
             bytes: 0,
             items: 0,
             source: source.clone(),
+            original: ItemStamp::snapshot(&metadata)?,
             destination: None,
             stage: None,
             backup: None,
@@ -226,7 +244,17 @@ impl Operation {
             },
             work: Vec::new(),
             phase: Phase::Deleting,
-            conflict: false,
+            conflict: None,
+            checked_rename: |source, target, approved| {
+                match approved {
+                    ApprovedEntry::RetainSource(old) => old.check(source, false)?,
+                    ApprovedEntry::ReplaceDestination { old, incoming } => {
+                        incoming.check(source, false)?;
+                        old.check(target, false)?;
+                    }
+                }
+                fs::rename(source, target)
+            },
             replacement: None,
             result: None,
             failure: None,
@@ -257,7 +285,11 @@ impl Operation {
         if kind == Kind::Move && destination == canonical_source {
             return Err(io::Error::other("The item is already in this folder"));
         }
-        operation.conflict = entry_exists(&destination)?;
+        operation.conflict = match fs::symlink_metadata(&destination) {
+            Ok(metadata) => Some(ItemStamp::snapshot(&metadata)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
         operation.destination = Some(destination);
         operation.phase = Phase::Copying;
         Ok(operation)
@@ -268,6 +300,17 @@ impl Operation {
     pub fn with_no_replace(mut self, move_to_empty: fn(&Path, &Path) -> io::Result<()>) -> Self {
         self.move_to_empty = move_to_empty;
         self
+    }
+
+    /// Install the platform's conditional move for both replacement paths.
+    pub fn with_checked_rename(mut self, checked_rename: CheckedRename) -> Self {
+        self.checked_rename = checked_rename;
+        self
+    }
+
+    pub fn conflict_unchanged(&self) -> bool {
+        self.conflict.as_ref().zip(self.destination.as_deref())
+            .is_some_and(|(stamp, path)| stamp.unchanged(path))
     }
 
     pub fn source(&self) -> &Path {
@@ -284,11 +327,11 @@ impl Operation {
     }
 
     pub fn conflict(&self) -> Option<&Path> {
-        self.conflict.then(|| self.destination.as_deref()).flatten()
+        self.conflict.as_ref().and(self.destination.as_deref())
     }
     pub fn cancellable(&self) -> bool {
         self.result.is_none()
-            && (self.conflict || matches!(self.phase, Phase::Copying | Phase::Deleting))
+            && (self.conflict.is_some() || matches!(self.phase, Phase::Copying | Phase::Deleting))
     }
     pub fn activity(&self) -> Activity {
         match self.phase {
@@ -314,7 +357,7 @@ impl Operation {
         choice: Collision,
         reserved: impl Fn(&Path) -> bool,
     ) -> io::Result<()> {
-        if !self.conflict {
+        if self.conflict.is_none() {
             return Ok(());
         }
         match choice {
@@ -331,7 +374,9 @@ impl Operation {
                         "Cannot replace the source or a containing folder; choose Keep Both",
                     ));
                 }
-                self.replacement = Some(ItemStamp::read(&fs::symlink_metadata(destination)?)?);
+                // The dialog refers to the version seen when it opened.
+                self.conflict.as_ref().unwrap().check(destination, false)?;
+                self.replacement = self.conflict.take();
             }
             Collision::KeepBoth => {
                 let target = self.destination.as_ref().unwrap();
@@ -350,7 +395,7 @@ impl Operation {
                 }
             }
         }
-        self.conflict = false;
+        self.conflict = None;
         Ok(())
     }
 
@@ -358,7 +403,7 @@ impl Operation {
         if !self.cancellable() {
             return;
         }
-        self.conflict = false;
+        self.conflict = None;
         self.work.clear(); // Close open file handles before removing staging files.
         if let Some(stage) = self.stage.take() {
             self.work.push(Work::Delete(stage));
@@ -367,7 +412,7 @@ impl Operation {
     }
 
     pub fn tick(&mut self) {
-        if self.result.is_some() || self.conflict {
+        if self.result.is_some() || self.conflict.is_some() {
             return;
         }
         let start = Instant::now();
@@ -398,7 +443,7 @@ impl Operation {
                 }
                 break;
             }
-            if self.result.is_some() || self.conflict || start.elapsed() >= Duration::from_millis(3)
+            if self.result.is_some() || self.conflict.is_some() || start.elapsed() >= Duration::from_millis(3)
             {
                 break;
             }
@@ -617,13 +662,25 @@ impl Operation {
                 // Open both directories before any public name changes.
                 let parent = File::open(target.parent().unwrap())?;
                 let staging = File::open(stage)?;
+                if !self.original.unchanged(&self.source) {
+                    return Err(io::Error::other("Source changed during transfer"));
+                }
+                // Do not move the old destination aside merely to discover
+                // EXDEV: restoring it changes the very revision we approved.
+                #[cfg(unix)]
+                if self.kind == Kind::Move && !self.copied_move
+                    && self.original.identity.0 != parent.metadata()?.dev()
+                {
+                    self.start_copy_move();
+                    return Ok(());
+                }
                 if self.kind == Kind::Copy || self.copied_move {
                     staging.sync_all()?;
                 }
                 let replacing = entry_exists(target)?;
                 if replacing {
                     let Some(expected) = &self.replacement else {
-                        self.conflict = true;
+                        self.conflict = Some(ItemStamp::snapshot(&fs::symlink_metadata(target)?)?);
                         return Ok(());
                     };
                     // The user confirmed the old revision, not a concurrent save.
@@ -636,7 +693,9 @@ impl Operation {
                     // Regular files can be replaced with a single rename. Moving
                     // the destination aside first would leave a gap on power loss.
                     if expected.file_type.is_dir() || incoming.file_type.is_dir() {
-                        let backup = retain_previous(target, stage, &staging, &parent)?;
+                        let backup = retain_previous(target, stage, &staging, &parent, |old, backup| {
+                            (self.checked_rename)(old, backup, ApprovedEntry::RetainSource(expected))
+                        })?;
                         self.backup = Some(backup);
                     }
                 }
@@ -646,7 +705,17 @@ impl Operation {
                         parent.sync_all()?;
                     }
                     if replacing && self.backup.is_none() {
-                        fs::rename(source, target)
+                        let expected = self.replacement.as_ref().unwrap();
+                        let staged;
+                        let incoming = if self.kind == Kind::Move && !self.copied_move {
+                            &self.original
+                        } else {
+                            staged = ItemStamp::read(&fs::symlink_metadata(&source)?)?;
+                            &staged
+                        };
+                        (self.checked_rename)(&source, target, ApprovedEntry::ReplaceDestination {
+                            old: expected, incoming,
+                        })
                     } else {
                         (self.move_to_empty)(&source, target)
                     }
@@ -946,6 +1015,27 @@ mod tests {
         assert!(source.is_dir());
     }
     #[test]
+    fn late_conflict_binds_the_revision_before_the_user_responds() {
+        let s = Sandbox::new();
+        let dest = s.dir("destination");
+        let source = s.0.join("a");
+        fs::write(&source, b"copy").unwrap();
+        let mut job = Operation::new(Kind::Copy, source, &dest).unwrap();
+        job.step().unwrap();
+        let target = dest.join("a");
+        fs::write(&target, b"first").unwrap();
+        while job.conflict().is_none() {
+            job.step().unwrap();
+        }
+        fs::write(&target, b"later version").unwrap();
+        assert!(job.resolve(Collision::Replace).is_err());
+        job.resolve(Collision::Skip).unwrap();
+        assert_eq!(finish(&mut job).unwrap(), Outcome::Skipped);
+        assert_eq!(fs::read(target).unwrap(), b"later version");
+        clean(&dest);
+    }
+
+    #[test]
     fn late_conflict_skip_cleans_staging() {
         let s = Sandbox::new();
         let dest = s.dir("destination");
@@ -1056,7 +1146,7 @@ mod tests {
         let staging = File::open(&stage).unwrap();
         fs::write(stage.join("item"), b"unfinished").unwrap();
         assert!(previous_version(&stage, uid).is_none());
-        let backup = retain_previous(&target, &stage, &staging, &parent).unwrap();
+        let backup = retain_previous(&target, &stage, &staging, &parent, |a, b| fs::rename(a, b)).unwrap();
         assert!(!target.exists());
         let previous = previous_version(&stage, uid).unwrap();
         assert_eq!(previous.join("draft"), backup);
@@ -1230,6 +1320,24 @@ mod cross_device_tests {
         );
         assert!(!directory.exists());
         assert_eq!(fs::read(target.0.join("renamed/data.bin")).unwrap(), bytes);
+
+        // Repeat with a non-empty destination on the other device.
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("new"), b"replacement").unwrap();
+        let published = target.0.join("renamed");
+        let mut replace = Operation::to_path(Kind::Move, directory.clone(), &published).unwrap();
+        replace.resolve(Collision::Replace).unwrap();
+        for _ in 0..10000 {
+            replace.tick();
+            if let Some(outcome) = replace.take_result() {
+                assert!(matches!(outcome.unwrap(), Outcome::Completed(_)));
+                break;
+            }
+        }
+        assert!(replace.copied_move);
+        assert!(!directory.exists());
+        assert!(!published.join("data.bin").exists());
+        assert_eq!(fs::read(published.join("new")).unwrap(), b"replacement");
         assert!(!fs::read_dir(&target.0).unwrap().any(|entry| {
             entry
                 .unwrap()
