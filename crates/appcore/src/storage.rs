@@ -360,3 +360,62 @@ pub fn hardware_epoch(observation: &Observation, disk: u64) -> Result<u64> {
 pub fn hardware_epoch(_: &Observation, _: u64) -> Result<u64> {
     Err(Error::UnsupportedPlatform)
 }
+
+#[cfg(target_os = "mochios")]
+pub use guarded_move::MoveSource;
+
+#[cfg(target_os = "mochios")]
+mod guarded_move {
+    use mochios_posix_client::{
+        Client, ClientError, FileRevision, RenameGuard, StatAtBase, SyscallEndpointTransport,
+        newlib_errno,
+    };
+    use std::{io, path::{Path, PathBuf}};
+
+    fn error(e: ClientError<mochi_user_platform::syscall::SysError>) -> io::Error {
+        let status = match e {
+            ClientError::Transport(e) => e.raw(),
+            ClientError::Remote(s) => i64::from(s),
+            _ => return io::Error::other("Invalid filesystem response"),
+        };
+        io::Error::from_raw_os_error(newlib_errno::from_status(status))
+    }
+
+    /// Binds a pending move to the entry observed before user confirmation.
+    /// Does not retain handles or grant access to either path.
+    pub struct MoveSource {
+        path: PathBuf,
+        revision: FileRevision,
+    }
+
+    impl MoveSource {
+        pub fn observe(path: &Path) -> io::Result<Self> {
+            if !path.is_absolute() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let client = Client::<SyscallEndpointTransport>::from_syscall_launch_context()
+                .map_err(error)?;
+            let revision = client
+                .entry_revision_at(StatAtBase::ProcessRoot, path.as_os_str().as_encoded_bytes())
+                .map_err(error)?;
+            Ok(Self { path: path.to_owned(), revision })
+        }
+
+        /// The filesystem checks the observed source and absent destination together.
+        pub fn move_if_absent(self, destination: &Path) -> io::Result<()> {
+            if !destination.is_absolute() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let client = Client::<SyscallEndpointTransport>::from_syscall_launch_context()
+                .map_err(error)?;
+            client.rename_at_checked(
+                StatAtBase::ProcessRoot,
+                self.path.as_os_str().as_encoded_bytes(),
+                StatAtBase::ProcessRoot,
+                destination.as_os_str().as_encoded_bytes(),
+                Some(RenameGuard { source: self.revision, destination: None }),
+            ).map_err(error)?;
+            Ok(())
+        }
+    }
+}
