@@ -361,7 +361,6 @@ pub fn hardware_epoch(_: &Observation, _: u64) -> Result<u64> {
     Err(Error::UnsupportedPlatform)
 }
 
-#[cfg(target_os = "mochios")]
 pub use guarded_move::MoveSource;
 
 #[cfg(target_os = "mochios")]
@@ -383,12 +382,17 @@ mod guarded_move {
 
     /// Binds a pending move to the entry observed before user confirmation.
     /// Does not retain handles or grant access to either path.
+    #[derive(Clone)]
     pub struct MoveSource {
         path: PathBuf,
         revision: FileRevision,
     }
 
     impl MoveSource {
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
         pub fn observe(path: &Path) -> io::Result<Self> {
             if !path.is_absolute() {
                 return Err(io::ErrorKind::InvalidInput.into());
@@ -402,7 +406,7 @@ mod guarded_move {
         }
 
         /// The filesystem checks the observed source and absent destination together.
-        pub fn move_if_absent(self, destination: &Path) -> io::Result<()> {
+        pub fn move_if_absent(&self, destination: &Path) -> io::Result<()> {
             if !destination.is_absolute() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
@@ -415,6 +419,65 @@ mod guarded_move {
                 destination.as_os_str().as_encoded_bytes(),
                 Some(RenameGuard { source: self.revision, destination: None }),
             ).map_err(error)?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(not(target_os = "mochios"))]
+mod guarded_move {
+    use std::{io, path::{Path, PathBuf}};
+
+    #[derive(Clone)]
+    pub struct MoveSource {
+        path: PathBuf,
+        #[cfg(target_os = "linux")]
+        metadata: std::fs::Metadata,
+    }
+
+    impl MoveSource {
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub fn observe(path: &Path) -> io::Result<Self> {
+            if !path.is_absolute() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            Ok(Self {
+                path: path.to_owned(),
+                #[cfg(target_os = "linux")]
+                metadata: std::fs::symlink_metadata(path)?,
+            })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        pub fn move_if_absent(&self, _: &Path) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        // Linux guarantees no replacement. Unlike the mochiOS filesystem,
+        // it cannot atomically compare the source revision within renameat2.
+        #[cfg(target_os = "linux")]
+        pub fn move_if_absent(&self, destination: &Path) -> io::Result<()> {
+            use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+            if !destination.is_absolute() {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let src = std::ffi::CString::new(self.path.as_os_str().as_bytes())?;
+            let dst = std::ffi::CString::new(destination.as_os_str().as_bytes())?;
+            let revision = |m: &std::fs::Metadata| {
+                (m.dev(), m.ino(), m.mode(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+            };
+            if revision(&self.metadata) != revision(&std::fs::symlink_metadata(&self.path)?) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            // Both strings are NUL terminated and live through the syscall.
+            if unsafe {
+                libc::renameat2(libc::AT_FDCWD, src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_NOREPLACE)
+            } != 0 {
+                return Err(io::Error::last_os_error());
+            }
             Ok(())
         }
     }
