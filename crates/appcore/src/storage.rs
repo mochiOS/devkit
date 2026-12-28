@@ -197,6 +197,37 @@ pub fn inventory_observation() -> Result<Observation> {
     Err(Error::UnsupportedPlatform)
 }
 
+pub use mochios_filesystem_protocol::storage_inventory::ReadOnlyReason;
+
+impl Observation {
+    /// Queries the same inventory generation on a worker thread. Older services
+    /// can still return the complete inventory without this extra information.
+    pub fn read_only_reason(&self, id: u64) -> Result<ReadOnlyReason> {
+        #[cfg(target_os = "mochios")]
+        {
+            self.snapshot.entries.iter().find(|e|
+                e.id == id && e.kind == Kind::Volume && e.read_only == Some(true)
+            ).ok_or(Error::InvalidArgument)?;
+            with_inventory_root(|root| {
+                let request = wire::ReasonRequest { generation: self.generation, volume: id };
+                let mut bytes = [0];
+                let count = mochi_user_platform::handle::query(
+                    root, wire::READ_ONLY_REASON, &request.encode(), &mut bytes,
+                ).map_err(Error::from)?;
+                if count != bytes.len() {
+                    return Err(Error::InvalidArgument);
+                }
+                ReadOnlyReason::decode(bytes[0]).ok_or(Error::InvalidArgument)
+            })
+        }
+        #[cfg(not(target_os = "mochios"))]
+        {
+            let _ = id;
+            Err(Error::UnsupportedPlatform)
+        }
+    }
+}
+
 /// Existing read-only API; callers needing a reservation also retain its generation.
 pub fn inventory() -> Result<Snapshot> {
     inventory_observation().map(|observed| observed.snapshot)
