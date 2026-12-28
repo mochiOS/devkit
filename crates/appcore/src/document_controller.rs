@@ -128,6 +128,7 @@ struct ControllerState {
     file: RefCell<Option<DocumentFile>>,
     selected_save_file: RefCell<Option<DocumentFile>>,
     open_panel: RefCell<Option<crate::panel::WeakOpenPanel>>,
+    save_panel: RefCell<Option<crate::panel::WeakSavePanel>>,
     revision: Rc<RevisionProvider>,
     pending_open: RefCell<Option<Box<dyn FnOnce()>>>,
 }
@@ -194,6 +195,7 @@ impl DocumentController {
             file: RefCell::new(None),
             selected_save_file: RefCell::new(None),
             open_panel: RefCell::new(None),
+            save_panel: RefCell::new(None),
             revision: revision.clone(),
             pending_open: RefCell::new(None),
         });
@@ -252,7 +254,17 @@ impl DocumentController {
             },
         );
 
+        #[cfg(any(target_os = "mochios", test))]
+        {
+            let owner = Rc::downgrade(&state);
+            save_panel.on_delivery_error(move |error| {
+                if let Some(state) = owner.upgrade() {
+                    present_save_failure(&state, error);
+                }
+            });
+        }
         *state.open_panel.borrow_mut() = Some(open_panel.downgrade());
+        *state.save_panel.borrow_mut() = Some(save_panel.downgrade());
         Self {
             state,
             operations,
@@ -325,9 +337,7 @@ impl DocumentController {
                 SaveRequest::SelectingDestination
             }
             Err(error) => {
-                *self.state.status.borrow_mut() = Some(error.clone());
-                self.alert
-                    .present_error(save_error_title(self.state.language), error);
+                present_save_failure(&self.state, error);
                 SaveRequest::Failed
             }
         }
@@ -438,7 +448,6 @@ impl DocumentController {
         let save_operations = Rc::clone(&self.operations);
         let save_panel = self.save_panel.clone();
         let save_open_panel = self.open_panel.clone();
-        let save_alert = self.alert.clone();
         let discard_state = Rc::clone(&self.state);
         let discard_open_panel = self.open_panel.clone();
         let cancel_state = Rc::clone(&self.state);
@@ -460,10 +469,7 @@ impl DocumentController {
                     Ok(SaveCurrentResult::NeedsSaveAs) => {
                         present_save_panel(&save_state, &save_panel);
                     }
-                    Err(error) => {
-                        *save_state.status.borrow_mut() = Some(error.clone());
-                        save_alert.present_error(save_error_title(language), error);
-                    }
+                    Err(error) => present_save_failure(&save_state, error),
                 }
             },
             move || {
@@ -581,6 +587,41 @@ fn confirmation_message(info: &DocumentInfo, language: Language) -> String {
     }
 }
 
+fn present_save_failure(state: &Rc<ControllerState>, error: String) {
+    // Choosing another destination is a new save. It must never resume
+    // a failed close or open, even if this second write succeeds.
+    state.busy.set(false);
+    state.pending.set(PendingAction::None);
+    state.pending_open.borrow_mut().take();
+    *state.status.borrow_mut() = Some(error.clone());
+    let language = state.language;
+    let owner = Rc::downgrade(state);
+    dismiss_picker_warning(state);
+    state.alert.present_action(
+        save_error_title(language),
+        error,
+        language.text("Save As…", "名前を付けて保存…"),
+        language.text("Keep Editing", "編集に戻る"),
+        move || {
+            if let Some(state) = owner.upgrade() {
+                choose_new_destination(&state);
+            }
+        },
+    );
+}
+
+fn choose_new_destination(state: &ControllerState) {
+    if state.busy.get() || state.alert.is_visible() || state.confirmation_window.get().is_some()
+        || state.open_panel.borrow().as_ref().and_then(|p| p.upgrade()).is_some_and(|p| p.is_visible())
+    {
+        return;
+    }
+    let panel = state.save_panel.borrow().as_ref().and_then(|p| p.upgrade());
+    if let Some(panel) = panel.filter(|p| !p.is_visible()) {
+        present_save_panel(state, &panel);
+    }
+}
+
 fn save_error_title(language: Language) -> &'static str {
     language.text("The document could not be saved.", "書類を保存できませんでした")
 }
@@ -680,7 +721,18 @@ fn save_current_document(
     }
 }
 
+// The native picker can fail to acknowledge delivery while the actual
+// write is still running. Do not carry its warning into another document.
+fn dismiss_picker_warning(state: &ControllerState) {
+    if let Some(panel) = state.save_panel.borrow().as_ref().and_then(|p| p.upgrade()) {
+        panel.dismiss_error();
+    }
+}
+
 fn complete_pending(state: &ControllerState, open_panel: &OpenPanel) {
+    if state.pending.get() != PendingAction::None {
+        dismiss_picker_warning(state);
+    }
     state.confirmation_window.set(None);
     match state.pending.replace(PendingAction::None) {
         PendingAction::None => {}
@@ -905,6 +957,95 @@ mod tests {
         assert!(save_current_document(&controller.state, &controller.operations).is_err());
         assert_eq!(controller.state.pending.get(), PendingAction::None);
         assert!(controller.state.pending_open.borrow().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn save_failure_keeps_edits_and_abandons_pending_actions_before_save_as() {
+        let root = temporary_directory();
+        let path = root.join("document.txt");
+        fs::write(&path, "original").unwrap();
+        let revision = Rc::new(Cell::new(0));
+        let current = revision.clone();
+        let controller = DocumentController::new(
+            DocumentInfo::at(path.clone(), DocumentMetadata::new("Text", "UTF-8")),
+            Some(root.clone()),
+            move || current.get(),
+            |_| panic!("unexpected open"),
+            |_| panic!("no implicit overwrite"),
+        );
+        revision.set(1);
+        let state = &controller.state;
+        state.pending.set(PendingAction::Open);
+        *state.pending_open.borrow_mut() = Some(Box::new(|| panic!("stale open")));
+        controller.save_panel.finish_delivery(Err("Read-only".into()), true);
+        assert!(controller.alert.is_visible());
+        assert!(!controller.save_panel.is_visible());
+        choose_new_destination(state);
+        assert!(!controller.save_panel.is_selecting());
+        assert!(!controller.is_busy() && controller.is_edited());
+        assert_eq!(state.pending.get(), PendingAction::None);
+        assert!(state.pending_open.borrow().is_none());
+        assert_eq!(controller.request_save(), SaveRequest::Busy);
+        assert!(!controller.request_close());
+        controller.alert.dismiss();
+        assert!(!controller.is_presenting());
+        choose_new_destination(state);
+        assert!(controller.save_panel.is_selecting());
+        assert!(controller.is_edited());
+        assert_eq!(controller.info().path.as_ref(), Some(&path));
+        assert_eq!(fs::read(path).unwrap(), b"original");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn picker_acknowledgement_failure_does_not_decide_a_pending_write() {
+        let root = temporary_directory();
+        let controller = DocumentController::new(
+            DocumentInfo::at(root.join("note.txt"), DocumentMetadata::new("Text", "UTF-8")),
+            Some(root.clone()),
+            || 1,
+            |_| panic!("unexpected open"),
+            |_| panic!("unexpected save"),
+        );
+        let state = &controller.state;
+        state.pending.set(PendingAction::Close);
+        state.busy.set(true);
+        controller.save_panel.finish_delivery(Ok(()), false);
+        assert!(controller.save_panel.is_visible());
+        assert!(controller.is_busy());
+        assert_eq!(state.pending.get(), PendingAction::Close);
+        present_save_failure(state, "Disk full".into());
+        assert!(controller.alert.is_visible());
+        assert!(!controller.save_panel.is_visible());
+        assert!(!controller.is_busy());
+        assert_eq!(state.pending.get(), PendingAction::None);
+        controller.alert.dismiss();
+        controller.open_panel.show();
+        choose_new_destination(state);
+        assert!(controller.open_panel.is_visible());
+        assert!(!controller.save_panel.is_selecting());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn completed_write_clears_picker_warning_before_continuing() {
+        let root = temporary_directory();
+        let controller = controller(Rc::new(Cell::new(0)), &root);
+        let state = &controller.state;
+        state.pending.set(PendingAction::Open);
+        let panel = controller.save_panel.clone();
+        let called = Rc::new(Cell::new(false));
+        let opened = called.clone();
+        *state.pending_open.borrow_mut() = Some(Box::new(move || {
+            assert!(!panel.is_visible());
+            opened.set(true);
+        }));
+        controller.save_panel.finish_delivery(Ok(()), false);
+        assert!(controller.save_panel.is_visible());
+        complete_pending(state, &controller.open_panel);
+        assert!(called.get());
+        assert_eq!(state.pending.get(), PendingAction::None);
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -251,6 +251,8 @@ impl PanelState {
 }
 
 struct FilePanel {
+    #[cfg(any(target_os = "mochios", test))]
+    delivery_error: std::cell::OnceCell<Box<dyn Fn(String)>>,
     title: String,
     state: Rc<PanelState>,
     name_field: TextField,
@@ -347,6 +349,8 @@ impl FilePanel {
 
         Self {
             title,
+            #[cfg(any(target_os = "mochios", test))]
+            delivery_error: std::cell::OnceCell::new(),
             name_field: TextField::with_interaction(name)
                 .placeholder(language.text("File name", "ファイル名")),
             state,
@@ -455,38 +459,41 @@ impl FilePanel {
         let result = if let Some(handler) = self.state.file_handler.borrow().clone() {
             crate::DocumentFile::from_panel(chosen).map_err(|e| e.to_string()).and_then(|file| handler(file))
         } else { (self.state.handler)(Path::new(&chosen.path)) };
-        match result {
-            Ok(()) => {
-                if mochi_user_platform::workspace::file_panel_finish(token, true).is_err() {
-                    self.state.alert.present_error(
-                        operation_error_title(self.state.mode, self.state.language),
-                        self.state.language.text(
-                            "The system file panel could not finish the operation.",
-                            "ファイル選択画面で操作を完了できませんでした。",
-                        ),
-                    );
+        let finished = match &result {
+            Ok(()) => mochi_user_platform::workspace::file_panel_finish(token, true),
+            Err(error) => mochi_user_platform::workspace::file_panel_finish_with_error(token, Some(error)),
+        };
+        self.finish_delivery(result, finished.is_ok());
+    }
+
+    // Workspace closes the native picker before delivery. Inline and preview
+    // pickers instead retain the selection and handle retries themselves.
+    #[cfg(any(target_os = "mochios", test))]
+    fn finish_delivery(&self, result: Result<(), String>, acknowledged: bool) {
+        let warning = self.state.language.text(
+            "The system file panel could not finish the operation.",
+            "ファイル選択画面で操作を完了できませんでした。",
+        );
+        let error = match (result, acknowledged) {
+            (Ok(()), true) => return,
+            // A submitted write can still succeed despite the IPC failure.
+            (Ok(()), false) => warning.to_owned(),
+            (Err(mut error), acknowledged) => {
+                if !acknowledged {
+                    error.push('\n');
+                    error.push_str(warning);
                 }
-            }
-            Err(error) => {
-                let reported = mochi_user_platform::workspace::file_panel_finish_with_error(
-                    token,
-                    Some(&error),
-                );
-                if reported.is_err() {
-                    self.state.alert.present_error(
-                        operation_error_title(self.state.mode, self.state.language),
-                        self.state.language.text(
-                            "The system file panel could not finish the operation.",
-                            "ファイル選択画面で操作を完了できませんでした。",
-                        ),
-                    );
+                if let Some(handler) = self.delivery_error.get() {
+                    handler(error);
                     return;
                 }
-                self.state
-                    .alert
-                    .present_error(operation_error_title(self.state.mode, self.state.language), error);
+                error
             }
-        }
+        };
+        self.state.alert.present_error(
+            operation_error_title(self.state.mode, self.state.language),
+            error,
+        );
     }
 
     fn set_directory(&self, directory: Option<&Path>) {
@@ -778,7 +785,28 @@ fn operation_error_title(mode: Mode, language: Language) -> &'static str {
 #[derive(Clone)]
 pub struct SavePanel(Rc<FilePanel>);
 
+pub(crate) struct WeakSavePanel(std::rc::Weak<FilePanel>);
+impl WeakSavePanel {
+    pub(crate) fn upgrade(&self) -> Option<SavePanel> { self.0.upgrade().map(SavePanel) }
+}
+
 impl SavePanel {
+    #[cfg(any(target_os = "mochios", test))]
+    pub(crate) fn on_delivery_error(&self, handler: impl Fn(String) + 'static) {
+        assert!(self.0.delivery_error.set(Box::new(handler)).is_ok());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_delivery(&self, result: Result<(), String>, acknowledged: bool) {
+        self.0.finish_delivery(result, acknowledged);
+    }
+
+    pub(crate) fn dismiss_error(&self) {
+        self.0.state.alert.dismiss();
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakSavePanel { WeakSavePanel(Rc::downgrade(&self.0)) }
+
     /// Receives the selected file itself, without requiring home-directory
     /// access. The path on DocumentFile is display metadata only.
     pub fn with_file(options: SavePanelOptions, handler: impl Fn(crate::DocumentFile) -> Result<(), String> + 'static) -> Self {

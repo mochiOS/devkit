@@ -205,11 +205,7 @@ impl DocumentController {
                                             state.pending_open.borrow_mut().take();
                                         }
                                     }
-                                    Err(error) => fail(
-                                        &state,
-                                        save_error_title(language),
-                                        error.to_string(),
-                                    ),
+                                    Err(error) => present_save_failure(&state, error.to_string()),
                                 }
                             }
                         },

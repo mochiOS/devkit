@@ -35,18 +35,45 @@ impl Alert {
 
     /// Presents an error in a new frontmost window, replacing an existing one.
     pub fn present_error(&self, title: impl Into<String>, message: impl Into<String>) {
-        if let Some(window) = self.state.window.get() {
-            viewkit::close_window(window);
-        }
-
-        let state = Rc::clone(&self.state);
+        self.dismiss();
         let requested = Rc::new(Cell::new(None));
-        let dismissed = Rc::clone(&requested);
-        let window = viewkit::request_alert_window(title, message, move || {
-            if state.window.get() == dismissed.get() {
+        let window = viewkit::request_alert_window(
+            title, message, self.response(requested.clone(), || {}),
+        );
+        requested.set(Some(window));
+        self.state.window.set(Some(window));
+    }
+
+    /// Run the action only if this alert still belongs to the active request.
+    fn response(
+        &self,
+        requested: Rc<Cell<Option<WindowId>>>,
+        action: impl FnOnce() + 'static,
+    ) -> impl FnOnce() + 'static {
+        let state = self.state.clone();
+        move || {
+            if requested.get().is_some() && state.window.get() == requested.get() {
                 state.window.set(None);
+                action();
             }
-        });
+        }
+    }
+
+    pub(crate) fn present_action(
+        &self,
+        title: &str,
+        message: String,
+        confirm: &str,
+        cancel: &str,
+        action: impl FnOnce() + 'static,
+    ) {
+        self.dismiss();
+        let requested = Rc::new(Cell::new(None));
+        let window = viewkit::request_confirmation_window(
+            title, message, confirm, cancel,
+            self.response(requested.clone(), action),
+            self.response(requested.clone(), || {}),
+        );
         requested.set(Some(window));
         self.state.window.set(Some(window));
     }
@@ -89,6 +116,21 @@ impl View for Alert {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_actions_cannot_reopen_a_picker_or_dismiss_a_new_error() {
+        let alert = Alert::new();
+        alert.present_action("Save failed", "Full".into(), "Save As", "Cancel", || {});
+        let old = alert.response(Rc::new(Cell::new(alert.state.window.get())), || panic!("stale"));
+        alert.present_error("New", "Error");
+        old();
+        assert!(alert.is_visible());
+        let active = alert.clone();
+        alert.response(Rc::new(Cell::new(alert.state.window.get())), move || {
+            assert!(!active.is_visible());
+        })();
+        assert!(!alert.is_visible());
+    }
 
     #[test]
     fn presenting_replaces_the_current_error_window() {
