@@ -10,26 +10,31 @@ Install the `org.mochios.development-tools` MPKG with `pkg install` (see
 and the clang driver under `/libraries/mochios-sdk`; they are not part of the
 System image.
 
-## Build and run in the guest
+## Build and run in Terminal (msh)
+
+Use a writable folder that does not already contain a file called
+`hello`. Set the search path in the current shell so Clang can also find
+the SDK linker. Run these commands one at a time.
 
 ```sh
-/libraries/mochios-sdk/samples/hello/build.sh
+export SDK=/libraries/mochios-sdk
+export PATH="$SDK/bin:$PATH"
+clang --version
+clang -O2 -o hello "$SDK/samples/hello/hello.c"
 ```
 
-`build.sh` invokes `/libraries/mochios-sdk/bin/clang` (override with `CC`),
-puts `/libraries/mochios-sdk/bin` on `PATH` so clang can find the mochiOS `ld`,
-and lets the driver find its SDK next to itself; no SDK path or target flag is
-passed. The same `PATH` entry lets you run `clang`, `ld` and `msign` without the
-full path. The System image is immutable, so the
-executable is written to `${TMPDIR:-/tmp}/hello` and then run. Override the
-executable path when needed:
+Only after compilation succeeds, run `./hello mochiOS`. Expected output
+is `hello from mochiOS, mochiOS`. If Clang is missing, check
+`ls /libraries/mochios-sdk/bin` and make sure the SDK package is installed.
+The system `gcc` command requires a connected mBoot compiler.
 
-```sh
-OUTPUT=$HOME/hello /libraries/mochios-sdk/samples/hello/build.sh
-```
+For your own program, save a UTF-8 text file as `hello.c` in Edit. In
+the folder containing that file, run `clang -o hello hello.c`. If Clang
+reports a line number, fix that line in Edit, save, and compile again
+before running the program.
 
-The script exits non-zero when the compiler is missing or the build fails; it
-never runs a stale executable or reports a failed build as success.
+The optional `build.sh` helper requires Bash and Unix utilities. The
+default msh session does not interpret Bash scripts.
 
 ## Signing test packages
 
