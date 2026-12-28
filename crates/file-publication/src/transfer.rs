@@ -415,9 +415,7 @@ impl Operation {
                         }
                         output.flush()?;
                         output.set_permissions(access_bits(metadata.permissions()))?;
-                        if self.copied_move {
-                            output.sync_all()?;
-                        }
+                        output.sync_all()?;
                         self.items += 1;
                     } else {
                         let remaining = remaining
@@ -511,9 +509,7 @@ impl Operation {
                 Work::FinishDirectory(path, permissions) => {
                     let directory = File::open(path)?;
                     directory.set_permissions(access_bits(permissions))?;
-                    if self.copied_move {
-                        directory.sync_all()?;
-                    }
+                    directory.sync_all()?;
                 }
                 Work::RemoveDirectory(path) => {
                     fs::remove_dir(path)?;
@@ -554,8 +550,16 @@ impl Operation {
             Phase::Committing => {
                 let target = self.destination.as_ref().unwrap();
                 let stage = self.stage.as_ref().unwrap();
-                if self.copied_move {
-                    File::open(stage)?.sync_all()?;
+                let source = if self.kind == Kind::Move && !self.copied_move {
+                    self.source.clone()
+                } else {
+                    stage.join("item")
+                };
+                // Open both directories before any public name changes.
+                let parent = File::open(target.parent().unwrap())?;
+                let staging = File::open(stage)?;
+                if self.kind == Kind::Copy || self.copied_move {
+                    staging.sync_all()?;
                 }
                 if entry_exists(target)? {
                     let Some(expected) = &self.replacement else {
@@ -564,23 +568,34 @@ impl Operation {
                     };
                     // The user confirmed the old revision, not a concurrent save.
                     expected.check(target, false)?;
-                    // Keep the old item until the staged replacement has been published.
-                    let backup = stage.join("previous");
-                    fs::rename(target, &backup)?;
-                    self.backup = Some(backup);
-                    if self.copied_move {
-                        File::open(stage)?.sync_all()?;
+                    let incoming = ItemStamp::read(&fs::symlink_metadata(&source)?)?;
+                    #[cfg(unix)]
+                    if incoming.identity == expected.identity {
+                        return Err(io::Error::other("Both names refer to the same file"));
+                    }
+                    // Regular files can be replaced with a single rename. Moving
+                    // the destination aside first would leave a gap on power loss.
+                    if expected.file_type.is_dir() || incoming.file_type.is_dir() {
+                        let backup = stage.join("previous");
+                        fs::rename(target, &backup)?;
+                        self.backup = Some(backup);
                     }
                 }
-                let source = if self.kind == Kind::Move && !self.copied_move {
-                    self.source.clone()
-                } else {
-                    stage.join("item")
+                let publish = || {
+                    if self.backup.is_some() {
+                        staging.sync_all()?;
+                    }
+                    fs::rename(source, target)
                 };
-                if let Err(error) = fs::rename(source, target) {
+                if let Err(error) = publish() {
                     if let Some(backup) = &self.backup {
+                        // Never overwrite a concurrent new destination during recovery.
+                        if entry_exists(target)? {
+                            return Err(error);
+                        }
                         fs::rename(backup, target)?;
                         self.backup = None;
+                        parent.sync_all()?;
                     }
                     if self.kind == Kind::Move
                         && !self.copied_move
@@ -591,16 +606,21 @@ impl Operation {
                     }
                     return Err(error);
                 }
+                // The target is already visible. A sync error must never
+                // trigger rollback or deletion of a cross-device source.
+                self.phase = Phase::Cleaning;
+                parent.sync_all().map_err(|error| {
+                    io::Error::other(format!(
+                        "{} was published but durability could not be confirmed: {error}",
+                        target.display()
+                    ))
+                })?;
                 if self.copied_move {
-                    // Never remove the source until all copied bytes and the
-                    // published directory entry have been synced successfully.
-                    File::open(target.parent().unwrap())?.sync_all()?;
                     self.work.push(Work::RemoveCopied);
                 }
                 if let Some(backup) = self.backup.take() {
                     self.work.push(Work::Delete(backup));
                 }
-                self.phase = Phase::Cleaning;
             }
             Phase::Cleaning => {
                 if let Some(stage) = self.stage.take() {
@@ -911,6 +931,46 @@ mod tests {
         );
         clean(&dest);
     }
+    #[cfg(unix)]
+    #[test]
+    fn moving_onto_a_second_link_does_not_report_a_successful_move() {
+        let s = Sandbox::new();
+        let dest = s.dir("destination");
+        let source = s.0.join("file");
+        let target = dest.join("file");
+        fs::write(&source, b"original").unwrap();
+        fs::hard_link(&source, &target).unwrap();
+        let mut job = Operation::new(Kind::Move, source.clone(), &dest).unwrap();
+        job.resolve(Collision::Replace).unwrap();
+        assert!(finish(&mut job).is_err());
+        assert_eq!(fs::read(source).unwrap(), b"original");
+        assert_eq!(fs::read(target).unwrap(), b"original");
+        clean(&dest);
+    }
+
+    #[test]
+    fn replacing_a_regular_file_never_stages_the_old_entry() {
+        for kind in [Kind::Move, Kind::Copy] {
+            let s = Sandbox::new();
+            let dest = s.dir("destination");
+            let source = s.0.join("file");
+            let target = dest.join("file");
+            fs::write(&source, b"updated").unwrap();
+            fs::write(&target, b"original").unwrap();
+            let mut job = Operation::new(kind, source.clone(), &dest).unwrap();
+            job.resolve(Collision::Replace).unwrap();
+            while !matches!(job.phase, Phase::Cleaning) {
+                job.step().unwrap();
+                assert!(job.backup.is_none());
+                assert!(!job.stage.as_ref().unwrap().join("previous").exists());
+            }
+            assert_eq!(fs::read(target).unwrap(), b"updated");
+            assert_eq!(source.exists(), kind == Kind::Copy);
+            finish(&mut job).unwrap();
+            clean(&dest);
+        }
+    }
+
     #[test]
     fn failed_publication_restores_previous_destination() {
         let s = Sandbox::new();
