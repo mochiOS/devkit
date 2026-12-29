@@ -1,7 +1,7 @@
 # AppCore usage guide
 
 This guide covers application API usage and SDK maintenance. See the
-[AppCore overview](../README.md) for the framework's role and a minimal application.
+[AppCore overview](../readme.md) for the framework's role and a minimal application.
 
 ## Files and application storage
 

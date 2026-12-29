@@ -50,7 +50,7 @@ class ReleaseTests(unittest.TestCase):
         dependency_path=os.path.relpath(dependency,app)
         (app/'Cargo.toml').write_text('[package]\nname="mochios-appcore"\nversion="0.1.0"\nedition="2021"\n[lib]\nname="appcore"\ncrate-type=["rlib"]\n[dependencies]\nrelease-fixture-dependency={path='+json.dumps(dependency_path)+'}\n')
         (app/'Kome.toml').write_text('[package]\nname="appcore"\nversion="0.1.0"\n')
-        (root/'LICENSE').write_text('release fixture only\n');(app/'README.md').write_text('release fixture only\n')
+        (root/'license').write_text('release fixture only\n');(app/'readme.md').write_text('release fixture only\n')
         for name in ['mochios.h','mochios_abi.h']:(app/'include'/name).write_text('/* release fixture */\n')
         (app/'lib/src/lib.kome').write_text('// release fixture\n')
         for name in ['release.pl','release_paths.py']:shutil.copy2(SCRIPTS/name,app/'scripts'/name)

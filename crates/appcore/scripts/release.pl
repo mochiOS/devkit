@@ -54,15 +54,15 @@ stage_file('Kome.toml', $stage);
 stage_kome_sources($stage);
 stage_file(File::Spec->catfile('include', 'mochios.h'), $stage);
 stage_file(File::Spec->catfile('include', 'mochios_abi.h'), $stage);
-stage_file('README.md', $stage);
-copy_file(File::Spec->catfile($workspace_root, 'LICENSE'), File::Spec->catfile($stage, 'LICENSE'));
+stage_file('readme.md', $stage);
+copy_file(File::Spec->catfile($workspace_root, 'license'), File::Spec->catfile($stage, 'license'));
 copy_file($shared_library, File::Spec->catfile($stage, basename($shared_library)));
 copy_file($static_library, File::Spec->catfile($stage, basename($static_library)));
 
 run('python3', File::Spec->catfile($Bin, 'release_paths.py'), 'check',
     '--stage', $stage, '--policy', $build->{policy});
 
-my @entries = qw(Kome.toml LICENSE README.md lib include libappcore.a libappcore.so);
+my @entries = qw(Kome.toml license readme.md lib include libappcore.a libappcore.so);
 my $output_directory = File::Spec->catdir($workspace_root, 'target', 'release');
 make_path($output_directory);
 my $filename = "$arch-appcore-$sdk_version.tar.zst";
