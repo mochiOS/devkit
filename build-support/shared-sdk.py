@@ -69,16 +69,18 @@ cache = root / 'out/cache/mdp'
 cache.mkdir(parents=True, exist_ok=True)
 current = cache / 'shared-sdk'
 previous = cache / 'shared-sdk.previous'
-if os.path.lexists(previous):
-    check_overlay(previous)
-    if not os.path.lexists(current):
-        previous.rename(current)
-    else:
-        check_overlay(current)
-        shutil.rmtree(previous)
-if os.path.lexists(current):
-    check_overlay(current)
 with tempfile.TemporaryDirectory(dir=cache, prefix='shared-sdk-') as work:
+    # Keep the recovery name intact until it can be retired atomically.
+    # Interrupted cleanup of a private work tree must not block the next run.
+    if os.path.lexists(previous):
+        check_overlay(previous)
+        if not os.path.lexists(current):
+            previous.rename(current)
+        else:
+            check_overlay(current)
+            previous.rename(Path(work) / 'recovered')
+    if os.path.lexists(current):
+        check_overlay(current)
     staged = Path(work) / 'sdk'
     staged.mkdir()
     prepare(staged)
@@ -91,4 +93,4 @@ with tempfile.TemporaryDirectory(dir=cache, prefix='shared-sdk-') as work:
             previous.rename(current)
         raise
     if previous.exists():
-        shutil.rmtree(previous)
+        previous.rename(Path(work) / 'retired')
