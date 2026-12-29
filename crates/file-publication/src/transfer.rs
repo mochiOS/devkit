@@ -110,7 +110,111 @@ fn access_bits(mut permissions: fs::Permissions) -> fs::Permissions {
     permissions
 }
 
+/// Share across roots in one confirmation. Removing one hard link changes
+/// the other link's ctime. Refuse ambiguous batches before the first unlink.
+#[derive(Default)]
+pub struct DeleteVerification {
+    #[cfg(unix)]
+    links: std::collections::BTreeSet<(u64, u64)>,
+}
+
+// A user-approved deletion must never enumerate new children during removal.
+// Preorder lets us verify ancestors first and remove children before parents.
+struct DeletePlan {
+    entries: Vec<(PathBuf, ItemStamp)>,
+    open: Vec<ReadDir>,
+    started: bool,
+    verified: usize,
+    path_bytes: usize,
+    local: DeleteVerification,
+}
+
+impl DeletePlan {
+    fn new(path: PathBuf, stamp: ItemStamp) -> Self {
+        Self {
+            local: DeleteVerification::default(),
+            path_bytes: path.as_os_str().len(),
+            entries: vec![(path, stamp)],
+            open: Vec::new(),
+            started: false,
+            verified: 0,
+        }
+    }
+
+    fn scan_one(&mut self) -> io::Result<bool> {
+        if !self.started {
+            let (root, stamp) = &self.entries[0];
+            if stamp.file_type.is_dir() {
+                if !stamp.unchanged(root) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.open.push(fs::read_dir(root)?);
+            }
+            self.started = true;
+        } else if let Some(dir) = self.open.last_mut() {
+            if let Some(entry) = dir.next() {
+                let path = entry?.path();
+                let metadata = fs::symlink_metadata(&path)?;
+                #[cfg(unix)]
+                if metadata.dev() != self.entries[0].1.identity.0 {
+                    return Err(io::ErrorKind::CrossesDevices.into());
+                }
+                self.path_bytes = self.path_bytes.saturating_add(path.as_os_str().len());
+                self.entries.try_reserve(1).map_err(|_| io::ErrorKind::OutOfMemory)?;
+                if metadata.is_dir() {
+                    self.open.push(fs::read_dir(&path)?);
+                }
+                self.entries.push((path, ItemStamp::snapshot(&metadata)?));
+            } else {
+                self.open.pop();
+            }
+        }
+        Ok(self.open.is_empty())
+    }
+
+    fn verify_one(&mut self, batch: Option<&mut DeleteVerification>) -> io::Result<bool> {
+        if !self.started || !self.open.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if let Some((path, stamp)) = self.entries.get(self.verified) {
+            let metadata = fs::symlink_metadata(path)?;
+            if ItemStamp::snapshot(&metadata)? != *stamp {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            #[cfg(unix)]
+            if !metadata.is_dir() && metadata.nlink() > 1
+                && !batch.unwrap_or(&mut self.local).links.insert(stamp.identity)
+            {
+                return Err(io::ErrorKind::TooManyLinks.into());
+            }
+            self.verified += 1;
+        }
+        Ok(self.verified == self.entries.len())
+    }
+
+    fn remove_one(&mut self) -> io::Result<()> {
+        let (path, stamp) = self.entries.last().unwrap();
+        // A parent may have been replaced even if the leaf still looks identical.
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        if parent.is_absolute() && fs::canonicalize(parent)? != parent {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if stamp.file_type.is_dir() {
+            stamp.check(path, true)?;
+            fs::remove_dir(path)?;
+        } else {
+            if !stamp.unchanged(path) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            fs::remove_file(path)?;
+        }
+        self.entries.pop();
+        Ok(())
+    }
+}
+
 enum Work {
+    PlannedDelete(Box<DeletePlan>),
     Copy(PathBuf, PathBuf),
     Directory(ReadDir, PathBuf),
     Bytes(File, File, ItemStamp, u64),
@@ -267,7 +371,9 @@ impl Operation {
             copied: Vec::new(),
         };
         if kind == Kind::Delete {
-            operation.work.push(Work::Delete(source));
+            operation.work.push(Work::PlannedDelete(Box::new(
+                DeletePlan::new(source, operation.original.clone()),
+            )));
             return Ok(operation);
         }
         let directory = target
@@ -297,6 +403,33 @@ impl Operation {
         operation.destination = Some(destination);
         operation.phase = Phase::Copying;
         Ok(operation)
+    }
+
+    /// Account for retained paths and metadata across a multi-root selection.
+    pub fn delete_plan_bytes(&self) -> usize {
+        match self.work.last() {
+            Some(Work::PlannedDelete(plan)) => plan.path_bytes.saturating_add(
+                plan.entries.capacity() * std::mem::size_of::<(PathBuf, ItemStamp)>(),
+            ),
+            _ => 0,
+        }
+    }
+
+    /// Enumerate at most one entry per call before asking for confirmation.
+    /// Keep this operation for execution. Dropping it leaves the tree untouched.
+    pub fn prepare_delete_step(&mut self) -> io::Result<bool> {
+        match self.work.last_mut() {
+            Some(Work::PlannedDelete(plan)) if self.items == 0 => plan.scan_one(),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+
+    /// Recheck a prepared selection after confirmation, before any batch mutation.
+    pub fn verify_delete_step(&mut self, batch: &mut DeleteVerification) -> io::Result<bool> {
+        match self.work.last_mut() {
+            Some(Work::PlannedDelete(plan)) if self.items == 0 => plan.verify_one(Some(batch)),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
+        }
     }
 
     /// Use the host's conditional move for publication and rollback into
@@ -604,6 +737,18 @@ impl Operation {
                             .push(Work::Compare(original, published, target, version));
                     }
                 }
+                Work::PlannedDelete(mut plan) => {
+                    if plan.scan_one()? && plan.verified >= plan.entries.len() {
+                        plan.remove_one()?;
+                        self.items += 1;
+                    } else if plan.open.is_empty() {
+                        plan.verify_one(None)?;
+                    }
+                    if !plan.entries.is_empty() {
+                        self.work.push(Work::PlannedDelete(plan));
+                    }
+                }
+                // Internal staging cleanup has no confirmation boundary.
                 Work::Delete(path) => {
                     let metadata = fs::symlink_metadata(&path)?;
                     if metadata.is_dir() && !metadata.file_type().is_symlink() {
@@ -1230,6 +1375,38 @@ mod tests {
         clean(&dest);
     }
     #[test]
+    fn delete_rechecks_nested_edits_before_removing_any_sibling() {
+        let s = Sandbox::new();
+        let tree = s.dir("tree");
+        let nested = tree.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("note"), b"first").unwrap();
+        fs::write(tree.join("sibling"), b"keep").unwrap();
+        let mut job = Operation::new(Kind::Delete, tree.clone(), &s.0).unwrap();
+        while !job.prepare_delete_step().unwrap() {}
+        fs::write(nested.join("note"), b"new contents").unwrap();
+        assert!(finish(&mut job).is_err());
+        assert_eq!(job.items, 0);
+        assert_eq!(fs::read(tree.join("sibling")).unwrap(), b"keep");
+        assert_eq!(fs::read(nested.join("note")).unwrap(), b"new contents");
+    }
+
+    #[test]
+    fn delete_does_not_visit_children_added_after_verification() {
+        let s = Sandbox::new();
+        let tree = s.dir("tree");
+        fs::write(tree.join("first"), b"old").unwrap();
+        let mut job = Operation::new(Kind::Delete, tree.clone(), &s.0).unwrap();
+        while !job.prepare_delete_step().unwrap() {}
+        let mut check = DeleteVerification::default();
+        while !job.verify_delete_step(&mut check).unwrap() {}
+        job.step().unwrap();
+        fs::write(tree.join("later"), b"keep").unwrap();
+        assert!(finish(&mut job).is_err());
+        assert_eq!(fs::read(tree.join("later")).unwrap(), b"keep");
+    }
+
+    #[test]
     fn deletes_tree_incrementally_and_can_stop_before_next_item() {
         let s = Sandbox::new();
         let source = s.dir("tree");
@@ -1237,9 +1414,11 @@ mod tests {
             fs::write(source.join(n.to_string()), b"x").unwrap();
         }
         let mut job = Operation::new(Kind::Delete, source.clone(), &s.0).unwrap();
-        job.step().unwrap(); // open directory
-        job.step().unwrap(); // enumerate one entry
-        job.step().unwrap(); // remove it
+        while !job.prepare_delete_step().unwrap() {}
+        let mut check = DeleteVerification::default();
+        while !job.verify_delete_step(&mut check).unwrap() {}
+        assert_eq!(job.items, 0);
+        job.step().unwrap(); // remove one recorded child
         assert_eq!(job.items, 1);
         assert!(source.is_dir());
         job.cancel();
