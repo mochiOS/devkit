@@ -1,0 +1,10 @@
+[workspace]
+
+[package]
+name = "counter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+appcore = { package = "mochios-appcore", git = "https://github.com/mochiOS/devkit" }

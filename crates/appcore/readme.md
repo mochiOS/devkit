@@ -17,6 +17,9 @@ are also included.
 
 ## Getting started
 
+For a runnable window with a button and shared state, follow the
+[Counter tutorial](../../samples/counter/readme.md) in a mochiOS workspace.
+
 Add the crate under the name `appcore`:
 
 ```toml
