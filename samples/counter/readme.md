@@ -88,14 +88,24 @@ and asks an administrator for consent.
 
 ## Run in mochiOS
 
-Use a development guest that trusts your development issuer. Transfer the
-signed file to `/tmp/counter.mpkg` in that guest. In Terminal, run:
+Use a development image that trusts your development issuer. From the
+mochiOS root on Linux, start the built image with the signed package:
 
 ```sh
-sudo /system/bin/mpk install /tmp/counter.mpkg
+MDEV_PACKAGE="$app/out/counter.mpkg" mmake run-existing
 ```
 
-Confirm the package identity and requested permissions. The GUI uses
+The launcher copies the file to a fresh guest disk as `/tmp/install.mpkg`.
+This requires sfdisk, dd and debugfs on the host. A persistent VM cannot
+be used for this step. The next fresh boot resets the guest disk.
+
+In the guest, sign in with an administrator account. Open Terminal and run:
+
+```sh
+sudo /system/bin/mpk install /tmp/install.mpkg
+```
+
+Check the package ID and version when prompted for installation approval. The GUI uses
 `ipc.client` and `ipc.server` for communication and `window.create` for
 its window. An installed launcher entry alone does not prove the app runs.
 
