@@ -32,6 +32,7 @@ Closing the window ends the preview. Starting it again resets the count.
 Edit [src/main.rs](src/main.rs) in your working copy. Change
 `saturating_add(1)` to `saturating_add(2)` and the label to `Add two`.
 Save and run the preview command again. Two clicks should now show **Count: 4**.
+Restore `saturating_add(1)` and `Add one` before building the native package.
 
 - `App::new` creates the state once. Creating it in `body` would reset it
   when ViewKit rebuilds the view.
@@ -44,3 +45,62 @@ Save and run the preview command again. Two clicks should now show **Count: 4**.
 This exercise runs on Linux. It does not install the app, add it to the OS
 image, or test guest permissions. Use your own package ID before distribution.
 See [the SDK workflow](../../docs/workflow.md) for the next steps.
+From a copied project, find the workflow and signing instructions under
+`tools/devkit/docs/workflow.md` and `tools/devkit/docs/identity.md` in the OS tree.
+
+## Build a native MPKG
+
+Use the original example from a checkout with `mmake bootstrap` and
+`mmake image` completed. Keep the sample in its own working copy as above.
+Run the following commands in the mochiOS root. The SDK descriptor stays
+on the build machine. Do not commit or distribute it.
+
+```sh
+app=applications/counter
+sdk="$PWD"/out/cache/mdp/developer-context.json
+mdp lock --project "$app" --context "$sdk"
+mdp build --project "$app" --context "$sdk"
+```
+
+The first command records the SDK identity in the project's `mdp.lock`.
+Review that file before adopting a new SDK. On subsequent builds, repeat
+only the build command. If MDP reports a changed SDK input, inspect the
+reported file or repository and rebuild the workspace before locking again.
+
+The MDP recipe compiles the Rust binary for x86-64 mochiOS and records its
+size and digest in the staged manifest. The unsigned installer is
+`applications/counter/out/mdp/application/application.mpkg`. The archive at
+`applications/counter/out/mdp/app-counter.tar.mdp` is a build artifact intended for MDP consumers.
+
+## Sign a development build
+
+Use an [identity](../../docs/identity.md) authorized for the package ID and
+the capabilities declared in the manifest. A signing key belongs in the
+local identity store, never in the application folder. For a real app,
+replace the example ID and vendor before building.
+
+```sh
+out/build/os/host-tools/release/msign package sign-auto "$app/out/mdp/application/application.mpkg" --output "$app/out/counter.mpkg"
+```
+
+Signing does not grant installation permission. The guest verifies the package
+and asks an administrator for consent.
+
+## Run in mochiOS
+
+Use a development guest that trusts your development issuer. Transfer the
+signed file to `/tmp/counter.mpkg` in that guest. In Terminal, run:
+
+```sh
+sudo /system/bin/mpk install /tmp/counter.mpkg
+```
+
+Confirm the package identity and requested permissions. The GUI uses
+`ipc.client` and `ipc.server` for communication and `window.create` for
+its window. An installed launcher entry alone does not prove the app runs.
+
+Press Alt+Space, search for Counter and press Enter. With the original
+example, click **Add one** twice, then focus the button with Tab and press
+Space. Check that the label reads **Count: 3**. Keep the button's
+`ButtonInteractionState` in the app so rebuilding the label does not
+replace the interaction state.

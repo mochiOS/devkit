@@ -17,4 +17,4 @@ description = "Count button presses"
 [[binary]]
 path = "/applications/Counter.app/entry.elf"
 kind = "application"
-requires = ["window.create"]
+requires = ["ipc.client", "ipc.server", "window.create"]

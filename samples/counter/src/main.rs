@@ -2,6 +2,7 @@ use appcore::prelude::*;
 
 struct Counter {
     count: State<u32>,
+    add: ButtonInteractionState,
 }
 
 impl App for Counter {
@@ -10,6 +11,7 @@ impl App for Counter {
     fn new() -> Self {
         Self {
             count: State::new(0),
+            add: ButtonInteractionState::new(),
         }
     }
 
@@ -22,7 +24,7 @@ impl App for Counter {
         VStack::new()
             .distribution(StackDistribution::Center)
             .child(Text::new(format!("Count: {}", count.get())))
-            .child(Button::new("Add one").on_click(move || {
+            .child(Button::with_interaction_state("Add one", self.add.clone()).on_click(move || {
                 count.set(count.get().saturating_add(1));
             }))
     }
