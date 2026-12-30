@@ -5,7 +5,13 @@ supported development path uses `mpack` for package construction and `msign`
 for local identity management, signing, and verification. Kome remains an
 unfinished language/tooling experiment and is not required by this workflow.
 
-## Quick start
+## Build your first application
+
+- [Run a C program in mochiOS](samples/hello/readme.md) with the native SDK.
+- [Build a GUI app on Linux](samples/counter/readme.md), preview it, then
+  install the signed package in a development VM.
+
+## Package an application on the host
 
 Import a Developer Certificate and its matching Ed25519 private key once:
 

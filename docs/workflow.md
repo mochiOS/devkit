@@ -13,9 +13,9 @@
 - [samples/counter](../samples/counter/readme.md): build an interactive Rust GUI
   with AppCore and ViewKit using the standard Linux preview.
 
-- [samples/hello](../samples/hello): minimal C application for the native SDK.
-  `build.sh` compiles it with `clang` from the installed developer-tools package
-  (`/libraries/mochios-sdk/bin`) and runs the result.
+- [samples/hello](../samples/hello/readme.md): compile and run C in the
+  guest Terminal using the installed SDK. Follow the msh commands in the
+  sample. The optional `build.sh` helper requires Bash.
 
 ## Application SDK
 
