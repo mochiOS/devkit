@@ -74,17 +74,72 @@ size and digest in the staged manifest. The unsigned installer is
 
 ## Sign a development build
 
+Choose one of the following two options. Keep the same terminal open
+through the VM launch. Use a new output name for each signing attempt
+and stop if any command fails.
+
+```sh
+app=applications/counter
+signed="$app/out/counter-$(date +%s).mpkg"
+```
+
+### With an existing signing identity
+
 Use an [identity](../../docs/identity.md) authorized for the package ID and
 the capabilities declared in the manifest. A signing key belongs in the
 local identity store, never in the application folder. For a real app,
 replace the example ID and vendor before building.
 
 ```sh
-out/build/os/host-tools/release/msign package sign-auto "$app/out/mdp/application/application.mpkg" --output "$app/out/counter.mpkg"
+out/build/os/host-tools/release/msign package sign-auto "$app/out/mdp/application/application.mpkg" --output "$signed"
 ```
 
 Signing does not grant installation permission. The guest verifies the package
 and asks an administrator for consent.
+
+### Local exercise without a developer account
+
+Use this option only with a disposable development image built with the
+repository's public test issuer. Anyone with the source tree can sign as
+this issuer. Never trust it in production or distribute the resulting MPKG.
+The temporary identity below is restricted to the unmodified Counter ID and
+its three capabilities. The subshell keeps your normal signing store intact.
+
+Run from the mochiOS root on Linux after the native build.
+
+```sh
+(
+  set -eu
+  umask 077
+  sign=out/build/os/host-tools/release/msign
+  fixture=tools/devkit/fixtures/development
+  d=$(mktemp -d /dev/shm/counter-sign.XXXXXX)
+  trap 'find "$d" -depth -delete' EXIT
+  export MOCHIOS_SIGNING_HOME="$d/identity"
+  now=$(date +%s)
+  "$sign" key generate --private-key "$d/application.key" \
+    --public-key "$d/application.pub"
+  "$sign" certificate issue --issuer-key "$fixture/issuer.key" \
+    --subject-public-key "$d/application.pub" \
+    --developer-id 019f9e5ac6687902b0e72fe53abfbef1 --serial "$now" \
+    --not-before "$((now-3600))" --not-after "$((now+86400))" \
+    --scope exact:org.example.counter --capability ipc.client \
+    --capability ipc.server --capability window.create \
+    --output "$d/developer.cert"
+  "$sign" identity import demo --certificate "$d/developer.cert" \
+    --key "$d/application.key" --default
+  "$sign" package sign-auto "$app/out/mdp/application/application.mpkg" \
+    --output "$signed"
+  "$sign" package verify "$signed" \
+    --root-public-key "$fixture/issuer.pub" --unix-time "$now"
+)
+```
+
+Check for `verified_package_id: org.example.counter`. The exercise
+certificate expires 24 hours after issuance. For a new test after expiry,
+choose a fresh output name and repeat the local signing block. This host check
+does not update guest trust or revocation data. If the development image
+is stale, rebuild it with `mmake image` before testing.
 
 ## Run in mochiOS
 
@@ -92,20 +147,23 @@ Use a development image that trusts your development issuer. From the
 mochiOS root on Linux, start the built image with the signed package:
 
 ```sh
-MDEV_PACKAGE="$app/out/counter.mpkg" mmake run-existing
+MDEV_PACKAGE="${signed:?Sign the package first}" mmake run-existing
 ```
 
 The launcher copies the file to a fresh guest disk as `/tmp/install.mpkg`.
 This requires sfdisk, dd and debugfs on the host. A persistent VM cannot
 be used for this step. The next fresh boot resets the guest disk.
 
-In the guest, sign in with an administrator account. Open Terminal and run:
+If the setup assistant appears, create a local administrator account.
+In the guest, sign in as an administrator. Open Terminal and run:
 
 ```sh
 sudo /system/bin/mpk install /tmp/install.mpkg
 ```
 
-Check the package ID and version when prompted for installation approval. The GUI uses
+Authenticate the command, then check the separate installation prompt for
+`org.example.counter` version `0.1.0` before approving. Wait for
+`Installation complete.` before searching for the app. The GUI uses
 `ipc.client` and `ipc.server` for communication and `window.create` for
 its window. An installed launcher entry alone does not prove the app runs.
 
